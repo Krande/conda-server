@@ -150,6 +150,11 @@ the server's configuration.
 
 ![The admin page with the create-channel form](docs/screenshots/admin.png)
 
+The Admin page can also switch on **issue reporting**, which posts the
+server's own failures to a GitHub or Forgejo repository with credentials,
+user details and private names scrubbed out; see
+[`docs/deploying.md`](./docs/deploying.md#issue-reporting).
+
 Every administrative change — channels created or deleted, members added or
 changed, packages uploaded, imported or deleted — is recorded in the
 **Audit log**, filterable by action, channel and actor.

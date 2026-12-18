@@ -327,3 +327,82 @@ class MaintenanceJob(Base):
     error: Mapped[str | None] = mapped_column(String(2048))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AppSetting(Base):
+    """Server-wide settings an admin edits from the web UI.
+
+    One row per settings group, the value a JSON object owned by the
+    module that reads it. Only non-secret configuration lives here:
+    credentials stay in the environment, where the operator put them.
+    """
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class FailureFingerprint(Base):
+    """One root cause of server failures, as reported to the issue tracker.
+
+    ``fingerprint`` is the stable hash of the failure with its noise
+    (paths, ids, numbers, timestamps) removed, so every recurrence lands
+    on the same row and the same tracker issue. ``unreported_count`` is
+    how many occurrences the tracker has not been told about yet: repeats
+    are batched into at most one comment an hour.
+    """
+
+    __tablename__ = "failure_fingerprints"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    # "request" or a job kind such as "reindex"; plus the route template
+    # or job name. Never a raw URL path, which can carry channel names.
+    kind: Mapped[str] = mapped_column(String(64))
+    where: Mapped[str] = mapped_column(String(255))
+    error_type: Mapped[str] = mapped_column(String(255))
+    first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    total_count: Mapped[int] = mapped_column(Integer, default=0)
+    unreported_count: Mapped[int] = mapped_column(Integer, default=0)
+    # Most recent occurrence, already scrubbed, so a batched comment
+    # posted later still has something to show.
+    last_message: Mapped[str | None] = mapped_column(Text)
+    last_traceback: Mapped[str | None] = mapped_column(Text)
+    issue_number: Mapped[int | None] = mapped_column(Integer)
+    issue_url: Mapped[str | None] = mapped_column(String(512))
+    # Which tracker ``issue_number`` belongs to. A change of repository
+    # in the admin panel must not comment on an unrelated issue there.
+    issue_target: Mapped[str | None] = mapped_column(String(512))
+    last_posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Backoff after a failed post.
+    failed_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Short lease so two pods don't post the same fingerprint at once.
+    claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class IssueReportPost(Base):
+    """Outcome of one attempt to post to the issue tracker.
+
+    Shown in the admin panel, and counted for the hourly cap on new
+    issues. ``action`` is ``open``, ``comment`` or ``reopen``; ``outcome``
+    is ``ok``, ``error`` or ``rate_limited``.
+    """
+
+    __tablename__ = "issue_report_posts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(32), index=True)
+    action: Mapped[str] = mapped_column(String(16))
+    outcome: Mapped[str] = mapped_column(String(16), index=True)
+    issue_number: Mapped[int | None] = mapped_column(Integer)
+    issue_url: Mapped[str | None] = mapped_column(String(512))
+    error: Mapped[str | None] = mapped_column(String(2048))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )

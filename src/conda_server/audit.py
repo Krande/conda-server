@@ -33,6 +33,7 @@ ACTIONS = frozenset(
         "member.add",
         "member.update",
         "member.remove",
+        "settings.issue_reporting",
     }
 )
 
