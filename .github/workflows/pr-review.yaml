@@ -11,12 +11,15 @@ name: Review Pull Request
 # original sticky-comment thread, and [release] supplies the version location
 # (the rest of the semantic-release config is deputy's built-in defaults).
 #
-# pull_request_target so the job (and GITHUB_TOKEN) can comment + label even on
-# fork PRs. It checks out the BASE ref only and never runs any PR-head code.
+# Plain pull_request (GitHub stopped starting pull_request_target workflows here on
+# 2026-12-03): a fork PR's token is read-only, so its sticky comment may not post.
+# It checks out the BASE ref only and never runs any PR-head code.
+# `labeled` is a trigger as well as `unlabeled`, so adding a release label re-runs
+# the check the PR is merged on.
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, edited, unlabeled]
+  pull_request:
+    types: [opened, synchronize, edited, labeled, unlabeled, reopened]
     branches: [main, develop]
 
 permissions:
@@ -35,19 +38,12 @@ jobs:
       - name: Checkout base ref (full history for the version calc)
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.ref }}   # base branch — never the untrusted PR head
+          ref: ${{ github.event.pull_request.base.ref }}   # base branch — never the PR head
           fetch-depth: 0
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - name: Install deputy
-        # deputy pins gitpython<3.1.60 itself from v0.5.2 — do not re-add it here.
-        run: pip install "deputy @ git+https://github.com/Krande/deputy.git@v0.9.0"
-
       - name: Review the PR (checks + sticky comment); fails if a check fails
-        run: deputy pr-review
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HAS_SOURCE_KEY: ${{ secrets.SOURCE_KEY != '' }}
+        uses: Krande/deputy@v0.13.0
+        with:
+          command: pr-review
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          has-source-key: ${{ secrets.SOURCE_KEY != '' }}

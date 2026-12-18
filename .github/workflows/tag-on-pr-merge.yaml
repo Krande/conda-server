@@ -19,24 +19,26 @@ name: Create Tag on PR Merge
 #   * Don't enable "Do not allow bypassing the above settings" in branch
 #     protection, or the deploy-key push is rejected.
 
+# Since 2026-12-03 GitHub won't start pull_request_target workflows here (startup_failure), so this runs on the
+# push the merge makes, as deputy >= 0.12 supports: it finds the merged PR from the pushed commit.
 on:
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
 
 permissions:
   id-token: write
   contents: write
   pull-requests: read
 
+# One release at a time, and never cancel one: a queued run for a later merge must
+# still get its turn. Queue on a fixed key; pushes with nothing to release skip in seconds.
 concurrency:
-  group: release-${{ github.sha }}
-  cancel-in-progress: true
+  group: release-main
+  cancel-in-progress: false
 
 jobs:
   tag:
     name: Tag release
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main (full history; deploy-key auth so the tag push triggers CI)
@@ -46,20 +48,13 @@ jobs:
           fetch-depth: 0
           ssh-key: ${{ secrets.SOURCE_KEY }}
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
       - name: Configure git identity for the release commit
         run: |
           git config user.name "semantic-release"
           git config user.email "semantic-release@users.noreply.github.com"
 
-      - name: Install deputy
-        # deputy pins gitpython<3.1.60 itself from v0.5.2 — do not re-add it here.
-        run: pip install "deputy @ git+https://github.com/Krande/deputy.git@v0.9.0"
-
       - name: Tag + release per the PR's release label
-        run: deputy tag-on-merge
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        uses: Krande/deputy@v0.13.0
+        with:
+          command: tag-on-merge
+          github-token: ${{ secrets.GITHUB_TOKEN }}
