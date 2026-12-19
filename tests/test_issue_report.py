@@ -612,3 +612,18 @@ async def test_background_worker_posts_queued_failures(app, forge):
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+
+async def test_background_reindex_failure_is_reported(app, forge, clock, monkeypatch):
+    """The BackgroundTasks reindex wrapper swallows errors: it must report them."""
+    from conda_server.api import channels as channels_api
+
+    async def broken(*_a: Any, **_kw: Any) -> None:
+        raise RuntimeError("index write failed")
+
+    monkeypatch.setattr(channels_api, "run_reindex_by_name", broken)
+    await _configure()
+    await channels_api._reindex_background("whatever")  # must not raise
+    await reporter.drain()
+    assert len(forge.issues) == 1
+    assert "`reindex`" in forge.issues[1]["body"]

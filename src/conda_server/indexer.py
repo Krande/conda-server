@@ -662,32 +662,30 @@ async def _sync_db_from_repodata(
     touched: set[int] = set()
     replaced: set[PackageVersion] = set()
 
-    for subdir in SUBDIRS:
-        key = f"{prefix}/{subdir}/repodata.json"
-        try:
-            raw = await storage.get(key)
-        except Exception:
-            continue
+    # Every index is read before any row is touched. Rows missing from an
+    # index are deleted below, so a subdir whose repodata.json could not be
+    # read must not look empty: load_repodata_entries returns {} only when
+    # the file is absent and raises when it exists but cannot be read or
+    # parsed. Raising here, before any write, leaves the session clean.
+    indexes = {subdir: await load_repodata_entries(storage, prefix, subdir) for subdir in SUBDIRS}
 
-        data = json.loads(raw)
-        # Both .tar.bz2 ("packages") and .conda ("packages.conda") sections.
-        for section in ("packages", "packages.conda"):
-            for filename, info in (data.get(section) or {}).items():
-                seen.add((subdir, filename))
-                pkg = await _get_or_create_package(session, channel, info["name"])
+    for subdir, entries in indexes.items():
+        for filename, info in entries.items():
+            seen.add((subdir, filename))
+            pkg = await _get_or_create_package(session, channel, info["name"])
 
-                existing_row = existing.get((subdir, filename))
-                if existing_row is None:
-                    row = _build_version(pkg.id, subdir, filename, info)
-                    session.add(row)
+            existing_row = existing.get((subdir, filename))
+            if existing_row is None:
+                row = _build_version(pkg.id, subdir, filename, info)
+                session.add(row)
+                touched.add(pkg.id)
+                added += 1
+            elif _version_changed(existing_row, info):
+                if _should_recapture_about(existing_row, info):
+                    replaced.add(existing_row)
                     touched.add(pkg.id)
-                    added += 1
-                elif _version_changed(existing_row, info):
-                    if _should_recapture_about(existing_row, info):
-                        replaced.add(existing_row)
-                        touched.add(pkg.id)
-                    _apply_version(existing_row, subdir, filename, info)
-                    updated += 1
+                _apply_version(existing_row, subdir, filename, info)
+                updated += 1
 
     for orphan_key, orphan_row in existing.items():
         if orphan_key not in seen:

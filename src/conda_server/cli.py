@@ -11,9 +11,9 @@ from conda_server import __version__
 from conda_server.backfill import DEFAULT_CONCURRENCY, backfill_about_batch
 from conda_server.config import get_settings
 from conda_server.db import dispose_engine, get_sessionmaker
-from conda_server.indexer import reindex_channel
 from conda_server.logging import configure_logging, get_logger
 from conda_server.models import Channel, ChannelMember, User
+from conda_server.publish import run_reindex
 from conda_server.storage import get_storage
 
 app = typer.Typer(add_completion=False, help="conda-server CLI")
@@ -86,8 +86,9 @@ async def _reindex(channel_name: str, verify: bool = False) -> None:
             if channel is None:
                 rprint(f"[red]channel not found:[/red] {channel_name}")
                 raise typer.Exit(code=1)
-            outcome = await reindex_channel(session, storage, channel, verify=verify)
-            await session.commit()
+            # Same lock and metrics as the server's reindex, so a CLI run
+            # cannot overwrite an upload landing at the same time.
+            outcome = await run_reindex(session, storage, channel, verify=verify)
         rprint(
             f"[green]reindexed[/green] {outcome.channel}: "
             f"+{outcome.added} ~{outcome.updated} -{outcome.removed} !{outcome.repaired}"
