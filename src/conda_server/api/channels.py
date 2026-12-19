@@ -55,6 +55,7 @@ from conda_server.indexer import (
     upsert_version,
     write_repodata,
 )
+from conda_server.issue_report import report_exception
 from conda_server.logging import get_logger
 from conda_server.metrics import (
     PACKAGE_DELETES,
@@ -290,6 +291,7 @@ async def _wipe_channel_storage(channel_name: str, storage_prefix: str) -> None:
             deleted=deleted,
         )
     except Exception as exc:
+        report_exception(exc, kind="job", where="channel storage wipe")
         log.exception(
             "channel.storage_wipe_failed",
             channel=channel_name,
@@ -593,6 +595,11 @@ async def upload_packages(
         except HTTPException:
             raise
         except Exception as exc:
+            # ValueError and PackageExists are the caller's problem (a bad
+            # archive, a name clash) and answered in the response; anything
+            # else is ours.
+            if not isinstance(exc, (ValueError, PackageExists)):
+                report_exception(exc, kind="upload", where="package upload")
             entry.setdefault("status", "error")
             entry["error"] = str(exc)
         results.append(entry)
@@ -1453,6 +1460,10 @@ async def _run_import_job(
                     await s.commit()
                 await _record_progress(entry=entry, ok=True, written=written)
             except Exception as exc:
+                # ValueError is a refused or unreachable upstream file,
+                # reported in the job's results; anything else is ours.
+                if not isinstance(exc, ValueError):
+                    report_exception(exc, kind="import", where="import package")
                 entry.setdefault("status", "error")
                 entry["error"] = str(exc)
                 await _record_progress(entry=entry, ok=False, written=0)
@@ -1477,6 +1488,7 @@ async def _run_import_job(
             completed=len(items),
         )
     except Exception as exc:
+        report_exception(exc, kind="import", where="import job")
         log.exception(
             "import.job_failed",
             job_id=job_id,
@@ -1982,6 +1994,7 @@ async def _run_about_backfill(*, job_id: int, channel_id: int, channel_name: str
             failed=stats.failed,
         )
     except Exception as exc:
+        report_exception(exc, kind="job", where="about backfill")
         log.exception("about.backfill_failed", job_id=job_id, channel=channel_name)
         async with sm() as session:
             j = await session.get(MaintenanceJob, job_id)
@@ -2016,5 +2029,6 @@ async def _reindex_background(channel_name: str, verify: bool = False) -> None:
                     repaired=outcome.repaired,
                 )
         except Exception as exc:
+            report_exception(exc, kind="reindex", where="reindex")
             REINDEX_RUNS.labels(channel=channel_name, result="failure").inc()
             log.exception("reindex.failed", channel=channel_name, error=str(exc))

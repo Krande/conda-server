@@ -10,6 +10,7 @@ import {
   about,
   audit,
   channels,
+  issueReporting,
   packages,
   search,
   tokens,
@@ -29,6 +30,9 @@ import type {
   AuditEntry,
   Channel,
   ChannelMember,
+  IssueReportingActivity,
+  IssueReportingSettings,
+  IssueReportingStatus,
   Package,
   UpstreamSearchResult,
   UpstreamVersionsResult,
@@ -46,6 +50,8 @@ export const queryKeys = {
     ["channels", channel, "packages", name] as const,
   recent: (limit: number) => ["recent", limit] as const,
   tokens: ["tokens"] as const,
+  issueReporting: ["admin", "issue-reporting"] as const,
+  issueReportingActivity: ["admin", "issue-reporting", "activity"] as const,
 };
 
 export function useRecentUploads(limit = 5, enabled = true) {
@@ -373,5 +379,37 @@ export function useDeletePackageVersion(channelName: string, packageName: string
       qc.invalidateQueries({ queryKey: queryKeys.package(channelName, packageName) });
       qc.invalidateQueries({ queryKey: queryKeys.packages(channelName) });
     },
+  });
+}
+
+export function useIssueReporting() {
+  return useQuery<IssueReportingStatus>({
+    queryKey: queryKeys.issueReporting,
+    queryFn: ({ signal }) => issueReporting.get(signal),
+  });
+}
+
+export function useIssueReportingActivity(enabled = true) {
+  return useQuery<IssueReportingActivity>({
+    queryKey: queryKeys.issueReportingActivity,
+    queryFn: ({ signal }) => issueReporting.activity(signal),
+    enabled,
+    refetchInterval: 30_000,
+  });
+}
+
+export function useSaveIssueReporting() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: IssueReportingSettings) => issueReporting.save(body),
+    onSuccess: (data) => {
+      qc.setQueryData(queryKeys.issueReporting, data);
+    },
+  });
+}
+
+export function useTestIssueReporting() {
+  return useMutation({
+    mutationFn: (body: IssueReportingSettings) => issueReporting.test(body),
   });
 }

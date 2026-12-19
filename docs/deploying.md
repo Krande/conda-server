@@ -69,6 +69,9 @@ All settings accept nested env vars with the `CONDA_SERVER_` prefix and
 | `CONDA_SERVER_UPLOAD__MAX_FILE_BYTES` | `1 GiB` | Per-file cap on admin uploads. |
 | `CONDA_SERVER_UPLOAD__MAX_TOTAL_BYTES` | `4 GiB` | Per-request cap across all files. |
 | `CONDA_SERVER_LOGGING__FORMAT` | `json` | `json` or `console`. |
+| `ISSUE_REPORT_TOKEN` | _unset_ | Token for [issue reporting](#issue-reporting). Not prefixed, never stored in the database. |
+| `ISSUE_REPORT_TOKEN_FILE` | _unset_ | Path to a file holding that token instead (a mounted secret). |
+| `ISSUE_REPORT_ALLOWED_HOSTS` | _unset_ | Comma-separated Forgejo hosts the token may be sent to. |
 
 TOML alternative via `conda-server.toml` (sibling to the CWD), see
 [`conda-server.example.toml`](../conda-server.example.toml).
@@ -346,6 +349,79 @@ Worthwhile alerts (not shipped yet):
 - **Mirror upstream fetch failure rate** — upstream degradation or
   misconfigured credentials.
 - **Pod restart count > N in 1h** — catch OOMs + crashloops.
+
+## Issue reporting
+
+conda-server can post its own failures as issues on a GitHub or Forgejo
+repository: unhandled errors in request handling (the ones that answer
+500), and failed background work: package uploads, imports, mirror
+fetches, reindexes, metadata backfills and cleanup sweeps. Upstream
+errors (a mirror's upstream returning 404 or timing out) and rejected
+input (a malformed archive) are not reported. It is **off by default**.
+
+**1. Give the server a token**, in its environment, never in the admin
+panel:
+
+```bash
+ISSUE_REPORT_TOKEN=<token>
+# or, with the token in a mounted secret:
+ISSUE_REPORT_TOKEN_FILE=/run/secrets/issue-report-token
+```
+
+- *GitHub*: a fine-grained personal access token for the one repository,
+  with **Issues: read and write** and **Metadata: read**. The account
+  behind it needs triage or write access to the repository, or GitHub
+  silently drops the labels the reporter uses to recognise repeats.
+- *Forgejo*: an access token with the `write:issue` and `read:repository`
+  scopes, from an account that can write issues and create labels in
+  the repository.
+
+For Forgejo, also list the host the token belongs to:
+
+```bash
+ISSUE_REPORT_ALLOWED_HOSTS=git.example.com
+```
+
+The panel decides where reports go, but only the operator decides where
+the token may be sent: without this list, anyone who can edit the panel
+could point it at a server of their own and receive the token. GitHub
+always means `api.github.com`. Only HTTPS is accepted.
+
+**2. Configure it in the web UI**: **Admin → Issue reporting**. Choose
+the forge, the repository (`owner/name`) and, for Forgejo, the instance
+URL (`https://git.example.com`; `/api/v1` is added for you). **Test
+connection** checks that the token can read the repository and create
+issues, and posts nothing. Then tick the switch and save.
+
+**What gets posted.** Each failure is reduced to a *fingerprint*: its
+error type, its message with paths, ids, numbers, timestamps, UUIDs and
+hex removed, its stack as module and function names, and where it
+happened (the route template or job kind). The first occurrence of a
+fingerprint opens an issue labelled `failure-fp:<hash>` with the error,
+the stack trace, the conda-server version and commit, when it happened
+and how often. Repeats are batched into at most one comment an hour
+with the count. If the issue was closed, a repeat reopens it. At most
+*N* new issues are opened per hour across the deployment (10 unless
+changed in the panel); failures held back by the cap are posted once
+the hour allows.
+
+**What never gets posted.** Before anything leaves the server the report
+is scrubbed of tokens and credentials (including those in URLs, query
+strings and `key=value` pairs), header values, cookies, e-mail
+addresses, user names, the names of private channels and of the packages
+in them, and package file names. Values worth tracing are replaced by a
+short keyed hash such as `<channel:3f9a0c1d2e>`. To look one up, find
+the `issue_report.refs` event with that hash in conda-server's own log.
+The hash is keyed with the session secret, so it can't be reversed by
+guessing names.
+
+**When the tracker is down.** Reporting never slows down or fails the
+request or job it reports on: failures are queued in memory and posted
+by a background task, which retries a failed post with exponential
+backoff (up to an hour). The panel lists the latest posts and their
+outcomes (posted, error, rate-limited) and the failures seen so far.
+If the in-memory queue overflows, further failures are dropped, and the
+panel shows how many.
 
 ## Rolling updates
 

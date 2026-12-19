@@ -33,6 +33,7 @@ from sqlalchemy import delete, select
 from conda_server.backfill import backfill_about_batch
 from conda_server.config import get_settings
 from conda_server.db import get_sessionmaker
+from conda_server.issue_report import report_exception
 from conda_server.logging import get_logger
 from conda_server.models import Channel, ImportJob
 from conda_server.storage import get_storage
@@ -101,7 +102,8 @@ async def trickle_about_backfill(*, per_channel: int) -> int:
                 )
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
+            report_exception(exc, kind="job", where="about backfill sweep")
             log.exception("cleanup.about_backfill_failed", channel=channel.name)
 
     return total
@@ -139,7 +141,8 @@ async def cleanup_loop() -> None:
                     )
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                report_exception(exc, kind="job", where="cleanup sweep")
                 log.exception("cleanup.sweep_failed")
 
         if backfill_enabled:
@@ -147,7 +150,8 @@ async def cleanup_loop() -> None:
                 await trickle_about_backfill(per_channel=cfg.about_backfill_per_sweep)
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                report_exception(exc, kind="job", where="cleanup sweep")
                 log.exception("cleanup.sweep_failed")
 
         await asyncio.sleep(interval)

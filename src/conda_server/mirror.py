@@ -16,6 +16,7 @@ import time
 
 import httpx
 
+from conda_server.issue_report import report_exception
 from conda_server.logging import get_logger
 from conda_server.metrics import (
     MIRROR_CACHE_HITS,
@@ -161,8 +162,14 @@ async def _stream_upstream_to_storage(
             await storage.put(key, bytes(buffer))
             return total
     except httpx.HTTPError as exc:
+        # The upstream's trouble, not ours: logged, not reported.
         log.warning("mirror.fetch_error", url=url, error=str(exc))
         return None
+    except Exception as exc:
+        # Storing what the upstream sent failed. Reported as a mirror
+        # fetch (the request that triggered it then won't report it again).
+        report_exception(exc, kind="mirror", where="mirror fetch")
+        raise
 
 
 async def fetch_package(storage: Storage, channel: Channel, subdir: str, filename: str) -> bool:

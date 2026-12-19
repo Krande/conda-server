@@ -9,6 +9,10 @@ import type {
   AuditEntry,
   Channel,
   ChannelMember,
+  IssueReportingActivity,
+  IssueReportingSettings,
+  IssueReportingStatus,
+  IssueReportingTestResult,
   Package,
   UpstreamSearchResult,
   UpstreamVersionsResult,
@@ -290,6 +294,18 @@ export const audit = {
   },
   actions: (signal?: AbortSignal) =>
     api<string[]>("/admin/audit/actions", { signal }),
+};
+
+export const issueReporting = {
+  get: (signal?: AbortSignal) =>
+    api<IssueReportingStatus>("/admin/issue-reporting", { signal }),
+  save: (body: IssueReportingSettings) =>
+    api<IssueReportingStatus>("/admin/issue-reporting", { method: "PUT", body }),
+  // Checks the given (possibly unsaved) settings; posts nothing.
+  test: (body: IssueReportingSettings) =>
+    api<IssueReportingTestResult>("/admin/issue-reporting/test", { method: "POST", body }),
+  activity: (signal?: AbortSignal) =>
+    api<IssueReportingActivity>("/admin/issue-reporting/activity", { signal }),
 };
 
 export const tokens = {
