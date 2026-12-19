@@ -25,17 +25,18 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 
-from conda_server.api.channels import (
-    PackageExists,
-    _publish_uploads,
-    _store_one_package,
-    record_uploads,
-)
+from conda_server.api.channels import record_uploads
 from conda_server.auth import current_user, require_channel_writer
 from conda_server.config import get_settings
 from conda_server.db import SessionDep
 from conda_server.logging import get_logger
 from conda_server.models import Channel, User
+from conda_server.publish import (
+    PackageExists,
+    channel_write_lock,
+    publish_uploads,
+    store_one_package,
+)
 from conda_server.storage import get_storage
 
 router = APIRouter(prefix="/api/v1", tags=["compat"])
@@ -71,7 +72,7 @@ async def prefix_upload(
     storage = get_storage()
     entry: dict[str, Any] = {"filename": filename}
     try:
-        placed = await _store_one_package(
+        placed = await store_one_package(
             file,
             channel,
             storage,
@@ -89,9 +90,11 @@ async def prefix_upload(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
         ) from exc
 
-    await _publish_uploads(session, storage, channel, [placed])
-    await record_uploads(session, user, channel, [entry])
-    await session.commit()
+    # Held through the commit, so a reindex cannot insert this row first.
+    async with channel_write_lock(session, channel.id):
+        await publish_uploads(session, storage, channel, [placed])
+        await record_uploads(session, user, channel, [entry])
+        await session.commit()
 
     log.info(
         "upload.prefix_compat",

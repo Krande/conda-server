@@ -311,7 +311,7 @@ async def test_import_pulls_upstream_into_storage(app, client, stub_upstream, tm
                 "conda_server.api.channels.rattler.IndexJson.from_package_archive",
                 return_value=_stub_index("hdf5", "2.1.0", "h0_0"),
             ),
-            patch("conda_server.api.channels._reindex_background"),
+            patch("conda_server.api.channels.run_reindex_by_name"),
         ):
             resp = await client.post(
                 "/api/channels/dest/import",
@@ -351,6 +351,55 @@ async def test_import_pulls_upstream_into_storage(app, client, stub_upstream, tm
             ).scalar_one()
             assert row.imported_from == "https://up.example/linux-64/hdf5-2.1.0-h0_0.conda"
             assert row.version == "2.1.0"
+    finally:
+        storage_module.reset_storage()
+
+
+@pytest.mark.asyncio
+async def test_import_fails_the_job_when_its_reindex_fails(app, client, stub_upstream, tmp_path):
+    """Stored but unlisted is not "completed": the operator has to reindex."""
+    user = await _seed_user(role="admin")
+    await _seed_channel("dest", owner=user)
+    cookie = make_session_cookie(user.subject)
+    stub_upstream.objects["/linux-64/hdf5-2.1.0-h0_0.conda"] = b"FAKE" * 64
+
+    store = ObstoreStorage(LocalStore(str(tmp_path)), supports_signing=False)
+    storage_module.set_storage(store)
+    # Longer than the job's error column, to show it is cut to fit.
+    reason = "index exploded " + "x" * 3000
+    try:
+        with (
+            patch(
+                "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+                return_value=_stub_index("hdf5", "2.1.0", "h0_0"),
+            ),
+            patch(
+                "conda_server.api.channels.run_reindex_by_name",
+                side_effect=RuntimeError(reason),
+            ),
+        ):
+            resp = await client.post(
+                "/api/channels/dest/import",
+                json={
+                    "upstream_url": "https://up.example",
+                    "packages": [{"subdir": "linux-64", "filename": "hdf5-2.1.0-h0_0.conda"}],
+                },
+                cookies={"session": cookie},
+            )
+            assert resp.status_code == 202, resp.text
+            job_id = resp.json()["job_id"]
+            await _await_import_jobs()
+
+        body = (
+            await client.get(
+                f"/api/channels/dest/import/jobs/{job_id}", cookies={"session": cookie}
+            )
+        ).json()
+        assert body["status"] == "failed"
+        assert body["error"].startswith("packages stored but reindex failed: index exploded")
+        assert len(body["error"]) == 2048
+        # The package itself did land; only listing it failed.
+        assert body["results"][0]["status"] == "stored"
     finally:
         storage_module.reset_storage()
 
