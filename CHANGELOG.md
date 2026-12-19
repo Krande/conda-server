@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.9.3 (2026-12-19)
+
+### Bug Fixes
+
+- **indexer**: Abort reindex when a repodata.json read fails instead of deleting rows
+  ([#29](https://github.com/Krande/conda-server/pull/29),
+  [`0d11acb`](https://github.com/Krande/conda-server/commit/0d11acb233b722656e5f1d6e953dfad3f11e9eb7))
+
+
 ## v0.9.2 (2026-12-19)
 
 ### Bug Fixes
