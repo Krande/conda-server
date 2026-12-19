@@ -134,3 +134,37 @@ async def test_shard_404_on_non_mirror(app, client, tmp_path, stub_upstream):
         await session.commit()
     resp = await client.get(f"/local/linux-64/shards/{SHARD_HASH_C}.msgpack.zst")
     assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_bare_shard_path_mirrored(app, client, tmp_path, stub_upstream):
+    """conda-forge's index has shards_base_url "": shards sit directly in the subdir."""
+    try:
+        await _seed_mirror(tmp_path)
+        shard_path = f"/linux-64/{SHARD_HASH_A}.msgpack.zst"
+        stub_upstream.responses = {shard_path: (200, {}, b"BARE_SHARD")}
+        r1 = await client.get(f"/cf{shard_path}")
+        assert r1.status_code == 200
+        assert r1.content == b"BARE_SHARD"
+        assert ("GET", shard_path) in stub_upstream.calls
+
+        before = len(stub_upstream.calls)
+        r2 = await client.get(f"/cf{shard_path}")
+        assert r2.status_code == 200
+        assert r2.content == b"BARE_SHARD"
+        assert len(stub_upstream.calls) == before
+    finally:
+        storage_module.reset_storage()
+
+
+@pytest.mark.asyncio
+async def test_bare_shard_path_head_forwards_upstream(app, client, tmp_path, stub_upstream):
+    try:
+        await _seed_mirror(tmp_path)
+        shard_path = f"/linux-64/{SHARD_HASH_B}.msgpack.zst"
+        stub_upstream.responses = {shard_path: (200, {"Content-Length": "7"}, b"")}
+        resp = await client.head(f"/cf{shard_path}")
+        assert resp.status_code == 200
+        assert stub_upstream.calls == [("HEAD", shard_path)]
+    finally:
+        storage_module.reset_storage()
