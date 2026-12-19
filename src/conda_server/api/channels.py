@@ -3,11 +3,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as _dt
-import hashlib
 import os
 import pathlib
 import tempfile
-from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Any
 
@@ -48,18 +46,10 @@ from conda_server.config import get_settings
 from conda_server.db import SessionDep, get_sessionmaker
 from conda_server.indexer import (
     apply_about,
-    invalidate_sharded_index,
-    load_repodata_entries,
-    reindex_channel,
-    repodata_entry,
-    upsert_version,
-    write_repodata,
 )
 from conda_server.logging import get_logger
 from conda_server.metrics import (
     PACKAGE_DELETES,
-    REINDEX_DURATION,
-    REINDEX_RUNS,
     UPLOAD_BYTES,
     UPLOADS_TOTAL,
 )
@@ -74,24 +64,22 @@ from conda_server.models import (
     PackageVersion,
     User,
 )
-from conda_server.package_about import PackageAbout, read_package_about
-from conda_server.storage import Storage, get_storage
+from conda_server.package_about import read_package_about
+from conda_server.publish import (
+    UPLOAD_CHUNK,
+    VALID_SUBDIRS,
+    StoredPackage,
+    channel_write_lock,
+    package_name_str,
+    publish_uploads,
+    remove_records,
+    run_reindex_by_name,
+    store_one_package,
+)
+from conda_server.storage import get_storage
 
 router = APIRouter(prefix="/channels", tags=["channels"])
 log = get_logger(__name__)
-
-VALID_SUBDIRS = {
-    "noarch",
-    "linux-64",
-    "linux-aarch64",
-    "linux-ppc64le",
-    "osx-64",
-    "osx-arm64",
-    "win-64",
-}
-
-# 1 MiB — balances write-call overhead against peak memory per upload.
-_UPLOAD_CHUNK = 1 * 1024 * 1024
 
 
 class ChannelIn(BaseModel):
@@ -571,7 +559,7 @@ async def upload_packages(
 
     storage = get_storage()
     results: list[dict[str, Any]] = []
-    stored: list[_StoredPackage] = []
+    stored: list[StoredPackage] = []
     running_total = 0
 
     for upload in files:
@@ -579,7 +567,7 @@ async def upload_packages(
         entry: dict[str, Any] = {"filename": filename}
         try:
             remaining_total = upload_cfg.max_total_bytes - running_total
-            placed = await _store_one_package(
+            placed = await store_one_package(
                 upload,
                 channel,
                 storage,
@@ -597,11 +585,14 @@ async def upload_packages(
             entry["error"] = str(exc)
         results.append(entry)
 
-    if stored:
-        await _publish_uploads(session, storage, channel, stored)
-
-    await record_uploads(session, user, channel, results)
-    await session.commit()
+    # Held through the commit: a reindex that ran between publishing and
+    # committing would insert these rows itself, and this commit would
+    # then fail on them.
+    async with channel_write_lock(session, channel.id):
+        if stored:
+            await publish_uploads(session, storage, channel, stored)
+        await record_uploads(session, user, channel, results)
+        await session.commit()
 
     log.info(
         "upload.batch",
@@ -635,271 +626,6 @@ async def record_uploads(
                     "replaced": r.get("replaced"),
                 },
             )
-
-
-class PackageExists(Exception):
-    """An upload that may not replace would have overwritten an archive."""
-
-
-@dataclass(frozen=True)
-class _StoredPackage:
-    """One archive that reached object storage, and what publishing it needs.
-
-    Everything here is read from the spooled file while it is still on
-    disk, because that is the only moment the bytes are local. Doing it
-    then means publishing never has to fetch the archive back — which is
-    what keeps an upload's cost proportional to the upload.
-    """
-
-    subdir: str
-    filename: str
-    size: int
-    #: The repodata.json record, ready to merge into the subdir's index.
-    record: dict[str, Any]
-    about: PackageAbout
-
-
-async def _store_one_package(
-    upload: UploadFile,
-    channel: Channel,
-    storage,
-    filename: str,
-    entry: dict[str, Any],
-    *,
-    max_file_bytes: int,
-    max_total_bytes: int,
-    replace: bool = True,
-    expected_sha256: str | None = None,
-) -> _StoredPackage:
-    """Spool upload → temp file → read metadata via rattler → stream into storage.
-
-    Side-effect: mutates ``entry`` with the outcome (status, subdir,
-    size) for the response body. The temp file is always cleaned up, and
-    only one exists at a time.
-
-    Hashes are computed during the spool rather than by re-reading the
-    file: repodata records carry sha256 and md5, the bytes are already
-    streaming past, and the alternative is a second full pass over an
-    archive that can be a gigabyte.
-
-    Enforces two caps: ``max_file_bytes`` for this single file, and
-    ``max_total_bytes`` as the remaining budget within the batch. Whichever
-    fires first aborts the spool before the tmpfile grows further.
-
-    ``replace=False`` raises :class:`PackageExists` instead of overwriting
-    an archive already at the key, and ``expected_sha256`` rejects bytes
-    that don't match the client's declared digest. Both are checked before
-    anything is written to storage.
-    """
-    if "/" in filename or ".." in filename or not filename:
-        raise ValueError("invalid filename")
-    if not filename.endswith((".conda", ".tar.bz2")):
-        raise ValueError("unsupported format (expected .conda or .tar.bz2)")
-    if parse_conda_filename(filename) is None:
-        raise ValueError("filename must be <name>-<version>-<build>.<conda|tar.bz2>")
-
-    # rattler reads from a filesystem path, so the upload has to be spooled
-    # somewhere local. Keeps us off the memory path and lets us stream the
-    # same file into object storage once the subdir is known.
-    #
-    # Deliberately the platform temp directory rather than a hardcoded
-    # "/tmp": that honours TMPDIR, which is how a deployment points this at
-    # a mounted volume instead of the container's own writable layer. Where
-    # those bytes land is the operator's decision, and hardcoding the path
-    # took it away from them.
-    suffix = ".conda" if filename.endswith(".conda") else ".tar.bz2"
-    fd, tmp_path = tempfile.mkstemp(suffix=suffix)
-    try:
-        spooled = 0
-        sha = hashlib.sha256()
-        md5 = hashlib.md5()
-        with os.fdopen(fd, "wb") as tmp:
-            while True:
-                chunk = await upload.read(_UPLOAD_CHUNK)
-                if not chunk:
-                    break
-                spooled += len(chunk)
-                if spooled > max_file_bytes:
-                    raise ValueError(f"file exceeds {max_file_bytes // (1024 * 1024)} MiB limit")
-                if spooled > max_total_bytes:
-                    raise ValueError("request exceeds aggregate upload limit")
-                sha.update(chunk)
-                md5.update(chunk)
-                tmp.write(chunk)
-
-        if expected_sha256 is not None and sha.hexdigest() != expected_sha256.strip().lower():
-            raise ValueError("sha256 of received bytes does not match the declared digest")
-
-        try:
-            index = rattler.IndexJson.from_package_archive(tmp_path)
-        except Exception as exc:
-            raise ValueError(f"cannot parse archive: {exc}") from exc
-
-        subdir = index.subdir
-        if subdir not in VALID_SUBDIRS:
-            raise ValueError(f"archive declares subdir={subdir!r}, not a known conda subdir")
-
-        key = f"{channel.storage_prefix.strip('/')}/{subdir}/{filename}"
-
-        async def _chunks():
-            # Python file IO is sync but fast; using a plain loop keeps the
-            # deps minimal (no aiofiles).
-            with open(tmp_path, "rb") as f:
-                while True:
-                    c = f.read(_UPLOAD_CHUNK)
-                    if not c:
-                        break
-                    yield c
-
-        # Whether this key is already taken decides nothing about
-        # acceptance — a re-upload replaces — but it is worth reporting.
-        # CI that rebuilds a package under a stable version+build-string
-        # replaces the artifact on every run, and the operator reading
-        # the response should be able to tell that apart from a first
-        # publish without diffing the channel.
-        previous = await storage.head(key)
-        if previous is not None and not replace:
-            raise PackageExists(f"{subdir}/{filename} already exists in {channel.name}")
-
-        content_type = "application/x-conda" if filename.endswith(".conda") else "application/x-tar"
-        written = await storage.put_stream(
-            key,
-            _chunks(),
-            content_type=content_type,
-            content_disposition=f'attachment; filename="{filename}"',
-        )
-        if written != spooled:
-            # The record about to be published carries the hash of the
-            # bytes we spooled; a different length in storage means it
-            # describes an object that isn't there. Refuse rather than
-            # index it — an unlisted archive is recoverable, an index
-            # entry no client can verify is what breaks every install.
-            raise ValueError(f"storage accepted {written} of {spooled} bytes")
-
-        UPLOADS_TOTAL.labels(channel=channel.name, subdir=subdir).inc()
-        UPLOAD_BYTES.labels(channel=channel.name).inc(written)
-
-        entry.update(
-            {
-                "status": "stored",
-                "subdir": subdir,
-                "size": written,
-                "name": _package_name_str(index.name),
-                "version": str(index.version),
-                "build": index.build,
-                "replaced": previous is not None,
-            }
-        )
-        return _StoredPackage(
-            subdir=subdir,
-            filename=filename,
-            size=written,
-            record=repodata_entry(
-                index=index,
-                filename=filename,
-                size=written,
-                sha256=sha.hexdigest(),
-                md5=md5.hexdigest(),
-            ),
-            # Free here and expensive later: the archive is on local disk
-            # for exactly this long, and reading about.json now is what
-            # spares the backfill sweep from fetching it back out of
-            # object storage to render a homepage link.
-            about=read_package_about(tmp_path),
-        )
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_path)
-
-
-_REPODATA_LOCKS: dict[int, asyncio.Lock] = {}
-
-
-def _repodata_lock(channel_id: int) -> asyncio.Lock:
-    """Serialise read-modify-write of one channel's repodata in this process.
-
-    Two uploads landing in the same subdir at once would otherwise race:
-    both read the index, each adds its own record, and whichever writes
-    second silently drops the other's package — the same invisible loss
-    this endpoint's ordering exists to prevent, arrived at by a different
-    route.
-
-    In-process only. It does not coordinate across replicas, and it is
-    not trying to: a channel has one writer in the deployments this
-    serves, and where that is not true a reindex reconciles storage back
-    into the index. Closing the reachable case is worth more than leaving
-    it open on the grounds that the unreachable one stays open.
-    """
-    lock = _REPODATA_LOCKS.get(channel_id)
-    if lock is None:
-        lock = _REPODATA_LOCKS[channel_id] = asyncio.Lock()
-    return lock
-
-
-async def _publish_uploads(
-    session: AsyncSession,
-    storage: Storage,
-    channel: Channel,
-    stored: list[_StoredPackage],
-) -> None:
-    """Merge stored archives into repodata and the database.
-
-    Cost is the size of the affected subdirs' indexes — a few hundred
-    kilobytes of JSON — and no artifact is fetched, so publishing a small
-    package stays a small operation no matter how large the channel has
-    grown.
-
-    Object storage is written before the database because it is what
-    clients read. A crash between the two leaves a package listed and
-    installable but missing from the server's own listing, which the next
-    reindex repairs; the reverse order would leave the row claiming a
-    package that no client can find.
-
-    **A filename that already exists is replaced, record and row
-    together.** The record is keyed by filename and is rewritten
-    wholesale, so the index describes the bytes this upload just stored
-    rather than the ones it displaced — an archive rebuilt under the same
-    version+build-string has a genuinely different hash, and any handling
-    that keeps the old record while taking the new bytes publishes a
-    hash no client can reproduce.
-    """
-    prefix = channel.storage_prefix.strip("/")
-    by_subdir: dict[str, list[_StoredPackage]] = {}
-    for item in stored:
-        by_subdir.setdefault(item.subdir, []).append(item)
-
-    async with _repodata_lock(channel.id):
-        for subdir, items in by_subdir.items():
-            entries = await load_repodata_entries(storage, prefix, subdir)
-            for item in items:
-                entries[item.filename] = item.record
-            await write_repodata(storage, prefix, subdir, entries)
-            # repodata.json is not the only index in the subdir. The
-            # sharded one a reindex leaves behind still advertises what
-            # this upload just replaced, and it is the one pixi reads
-            # first.
-            await invalidate_sharded_index(storage, prefix, subdir)
-
-    for item in stored:
-        row = await upsert_version(session, channel, item.subdir, item.filename, item.record)
-        apply_about(row, item.about)
-    channel.repodata_updated_at = _dt.datetime.now(_dt.UTC)
-
-
-def _package_name_str(name: Any) -> str:
-    """Extract the bare package-name string from a rattler PackageName.
-
-    ``str(rattler.PackageName("foo"))`` returns ``'PackageName("foo")'``
-    — its repr — not the underlying name. Use the explicit ``.source``
-    accessor instead (it preserves the recipe's casing; ``.normalized``
-    would lowercase, which is fine when comparing but loses the original
-    spelling for display).
-    """
-    if hasattr(name, "source"):
-        return name.source
-    if hasattr(name, "normalized"):
-        return name.normalized
-    return str(name)
 
 
 class ImportItem(BaseModel):
@@ -1163,7 +889,7 @@ async def import_preview(
 
     for r in records:
         item = PreviewItem(
-            name=_package_name_str(r.name),
+            name=package_name_str(r.name),
             version=str(r.version),
             build=r.build,
             subdir=r.subdir,
@@ -1460,8 +1186,15 @@ async def _run_import_job(
     try:
         await asyncio.gather(*(_process(it) for it in items))
         # Reindex once at the end — the workers added rows in parallel
-        # and we only want one repodata regen per job.
-        await _reindex_background(channel_name)
+        # and we only want one repodata regen per job. Until it succeeds
+        # the imported packages are stored but not listed, so a failure
+        # here fails the job rather than reporting it completed.
+        try:
+            await run_reindex_by_name(channel_name, get_storage())
+        except Exception as exc:
+            raise _ImportReindexFailed(
+                f"packages stored but reindex failed: {exc}; run reindex"
+            ) from exc
         async with sm() as s:
             j = await s.get(ImportJob, job_id)
             if j is not None:
@@ -1486,9 +1219,17 @@ async def _run_import_job(
             j = await s.get(ImportJob, job_id)
             if j is not None:
                 j.status = "failed"
-                j.error = str(exc)
+                j.error = str(exc)[:_JOB_ERROR_MAX]
                 j.finished_at = _dt.datetime.now(_dt.UTC)
                 await s.commit()
+
+
+#: Length of ``ImportJob.error``.
+_JOB_ERROR_MAX = 2048
+
+
+class _ImportReindexFailed(Exception):
+    """The import's packages were stored, but the closing reindex failed."""
 
 
 async def _import_one_package(
@@ -1537,7 +1278,7 @@ async def _import_one_package(
                 if resp.status_code >= 400:
                     raise ValueError(f"upstream returned {resp.status_code}")
                 with os.fdopen(fd, "wb") as tmp:
-                    async for chunk in resp.aiter_bytes(_UPLOAD_CHUNK):
+                    async for chunk in resp.aiter_bytes(UPLOAD_CHUNK):
                         spooled += len(chunk)
                         if spooled > max_file_bytes:
                             raise ValueError(
@@ -1562,7 +1303,7 @@ async def _import_one_package(
         parsed = parse_conda_filename(filename)
         assert parsed is not None  # validated above
         fn_name, fn_version, fn_build = parsed
-        archive_name = _package_name_str(index.name)
+        archive_name = package_name_str(index.name)
         if archive_name.lower() != fn_name.lower():
             raise ValueError(f"archive name={archive_name!r} disagrees with filename {fn_name!r}")
         if str(index.version) != fn_version:
@@ -1577,7 +1318,7 @@ async def _import_one_package(
         async def _chunks():
             with open(tmp_path, "rb") as f:
                 while True:
-                    c = f.read(_UPLOAD_CHUNK)
+                    c = f.read(UPLOAD_CHUNK)
                     if not c:
                         break
                     yield c
@@ -1672,8 +1413,9 @@ async def delete_package(
     """Remove a single uploaded .conda / .tar.bz2 from a non-mirror channel.
 
     Deletes the bytes from object storage and the corresponding rows; if
-    it was the last version of a package, the package row goes too. A
-    background reindex regenerates repodata so clients stop seeing it.
+    it was the last version of a package, the package row goes too. The
+    record leaves repodata before this returns, so clients stop seeing
+    the file at once; a background reindex then reconciles the rest.
     Requires writer+; mirror channels are rejected because upstream is
     authoritative.
     """
@@ -1704,32 +1446,39 @@ async def delete_package(
         )
 
     storage = get_storage()
-    key = f"{channel.storage_prefix.strip('/')}/{subdir}/{filename}"
-    # Object already gone — keep going so the DB reaches a consistent state.
-    with contextlib.suppress(FileNotFoundError):
-        await storage.delete(key)
+    prefix = channel.storage_prefix.strip("/")
+    key = f"{prefix}/{subdir}/{filename}"
+    async with channel_write_lock(session, channel.id):
+        # The record goes first: an index entry for a file that is gone
+        # breaks installs, while a file nothing lists is harmless.
+        await remove_records(storage, prefix, subdir, [filename])
+        # Object already gone — keep going so the DB reaches a consistent state.
+        with contextlib.suppress(FileNotFoundError):
+            await storage.delete(key)
 
-    package_id = version.package_id
-    await session.delete(version)
-    await session.flush()
+        package_id = version.package_id
+        await session.delete(version)
+        await session.flush()
 
-    remaining = await session.execute(
-        select(PackageVersion).where(PackageVersion.package_id == package_id).limit(1)
-    )
-    if remaining.scalar_one_or_none() is None:
-        pkg = await session.get(Package, package_id)
-        if pkg is not None:
-            await session.delete(pkg)
+        remaining = await session.execute(
+            select(PackageVersion).where(PackageVersion.package_id == package_id).limit(1)
+        )
+        if remaining.scalar_one_or_none() is None:
+            pkg = await session.get(Package, package_id)
+            if pkg is not None:
+                await session.delete(pkg)
 
-    await audit.record(
-        session,
-        user,
-        "package.delete",
-        channel_name=channel.name,
-        target=filename,
-        meta={"subdir": subdir},
-    )
-    await session.commit()
+        await audit.record(
+            session,
+            user,
+            "package.delete",
+            channel_name=channel.name,
+            target=filename,
+            meta={"subdir": subdir},
+        )
+        # Committed under the lock, so a reindex never sees the row this
+        # delete has already unlisted.
+        await session.commit()
 
     PACKAGE_DELETES.labels(channel=channel.name, subdir=subdir).inc()
 
@@ -1993,28 +1742,12 @@ async def _run_about_backfill(*, job_id: int, channel_id: int, channel_name: str
 
 
 async def _reindex_background(channel_name: str, verify: bool = False) -> None:
-    """Run a reindex in its own session so the request's session isn't held open."""
-    sm = get_sessionmaker()
-    with REINDEX_DURATION.labels(channel=channel_name).time():
-        try:
-            async with sm() as session:
-                result = await session.execute(select(Channel).where(Channel.name == channel_name))
-                channel = result.scalar_one_or_none()
-                if channel is None:
-                    log.warning("reindex.channel_missing", channel=channel_name)
-                    REINDEX_RUNS.labels(channel=channel_name, result="missing").inc()
-                    return
-                outcome = await reindex_channel(session, get_storage(), channel, verify=verify)
-                await session.commit()
-                REINDEX_RUNS.labels(channel=channel_name, result="success").inc()
-                log.info(
-                    "reindex.finished",
-                    channel=outcome.channel,
-                    added=outcome.added,
-                    updated=outcome.updated,
-                    removed=outcome.removed,
-                    repaired=outcome.repaired,
-                )
-        except Exception as exc:
-            REINDEX_RUNS.labels(channel=channel_name, result="failure").inc()
-            log.exception("reindex.failed", channel=channel_name, error=str(exc))
+    """Run a reindex in its own session so the request's session isn't held open.
+
+    For BackgroundTasks only: nothing is left to report a failure to once
+    the response has gone, so it is logged (and counted by run_reindex).
+    """
+    try:
+        await run_reindex_by_name(channel_name, get_storage(), verify=verify)
+    except Exception as exc:
+        log.exception("reindex.failed", channel=channel_name, error=str(exc))
