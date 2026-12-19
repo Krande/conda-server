@@ -64,16 +64,20 @@ REPODATA_FILES = {
 }
 
 
-_SHARD_RE = re.compile(r"^shards/[0-9a-f]{64}\.msgpack\.zst$")
+_SHARD_RE = re.compile(r"^(shards/)?[0-9a-f]{64}\.msgpack\.zst$")
 
 
 def _is_shard(filename: str) -> bool:
-    """CEP-16 per-name shard — `shards/<sha256-hex>.msgpack.zst` under the subdir.
+    """CEP-16 per-name shard — `<sha256-hex>.msgpack.zst` under the subdir.
 
     The `repodata_shards.msgpack.zst` index references these by sha256
-    hash and the convention (CEP-16, what rattler-index writes and what
-    pixi/rattler requests) is to keep them in a `shards/` subfolder
-    alongside `repodata.json`. Content-addressed, so cache forever.
+    hash; where they live is the index's `info.shards_base_url`, relative
+    to the subdir. rattler-index writes them to a `shards/` subfolder,
+    while conda-forge publishes `shards_base_url: ""`, i.e. the shards sit
+    directly in the subdir. Both layouts are served. A mirror passes the
+    index through verbatim and fetches the shard at the same path
+    upstream, so a client asks for whichever the upstream index names.
+    Content-addressed, so cache forever.
     """
     return _SHARD_RE.match(filename) is not None
 
@@ -199,9 +203,9 @@ async def _serve_shard(
 ) -> Response:
     """Per-name CEP-16 shard — content-addressed, cache forever.
 
-    Lives at ``<subdir>/shards/<sha256-hex>.msgpack.zst`` both upstream
-    and locally (the CEP-16 layout — what rattler-index writes and what
-    pixi/rattler requests). 302 to a presigned URL on cache hit; mirror
+    Lives at ``<subdir>/shards/<sha256-hex>.msgpack.zst`` (what
+    rattler-index writes) or ``<subdir>/<sha256-hex>.msgpack.zst`` (what
+    conda-forge publishes), at the same path upstream and locally. 302 to a presigned URL on cache hit; mirror
     channels fetch upstream first, storing content-type +
     content-disposition on the object so the eventual redirect serves
     the right headers.
