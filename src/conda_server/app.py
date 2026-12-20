@@ -24,9 +24,12 @@ from conda_server.api import (
     search,
     upstream,
 )
+from conda_server.api import issue_reporting as issue_reporting_api
 from conda_server.cleanup import cleanup_loop
 from conda_server.config import get_settings
 from conda_server.db import dispose_engine
+from conda_server.issue_report.middleware import FailureReportMiddleware
+from conda_server.issue_report.reporter import reporter
 from conda_server.logging import configure_logging
 from conda_server.metrics import metrics_endpoint
 
@@ -35,12 +38,14 @@ from conda_server.metrics import metrics_endpoint
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     await _fail_orphaned_jobs()
     cleanup_task = asyncio.create_task(cleanup_loop())
+    report_task = asyncio.create_task(reporter.run())
     try:
         yield
     finally:
-        cleanup_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await cleanup_task
+        for task in (report_task, cleanup_task):
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
         await dispose_engine()
 
 
@@ -95,6 +100,8 @@ def create_app() -> FastAPI:
         secret_key=settings.auth.session_secret,
         https_only=settings.auth.session_https_only,
     )
+    # Outermost of ours: sees every unhandled exception, reports it, re-raises.
+    app.add_middleware(FailureReportMiddleware)
 
     app.include_router(health.router)
     # Prometheus scrape target. Registered before the SPA fallback so it
@@ -105,6 +112,7 @@ def create_app() -> FastAPI:
     app.include_router(packages.router, prefix="/api")
     app.include_router(search.router, prefix="/api")
     app.include_router(audit_api.router, prefix="/api")
+    app.include_router(issue_reporting_api.router, prefix="/api")
     app.include_router(upstream.router, prefix="/api")
     app.include_router(about_api.router, prefix="/api")
     app.include_router(prefix_compat.router)

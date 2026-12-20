@@ -5,6 +5,7 @@ import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { PageSpinner } from "@/components/ui/Spinner";
 import { CreateChannelForm } from "@/components/CreateChannelForm";
+import { IssueReportingCard } from "@/components/IssueReportingCard";
 import { loginRedirectUrl, useCurrentUser } from "@/lib/auth";
 
 export default function Admin() {
@@ -78,6 +79,8 @@ export default function Admin() {
           <CreateChannelForm onCreated={setLastCreated} />
         </CardBody>
       </Card>
+
+      <IssueReportingCard />
     </div>
   );
 }

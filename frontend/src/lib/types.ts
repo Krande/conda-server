@@ -140,3 +140,66 @@ export interface AuditEntry {
   meta: Record<string, unknown>;
   created_at: string;
 }
+
+export type IssueForge = "github" | "forgejo";
+
+// What an admin may edit. The tracker token is not part of it: it lives in
+// the server's environment and the API only says whether it is set.
+export interface IssueReportingSettings {
+  enabled: boolean;
+  forge: IssueForge;
+  base_url: string | null;
+  repo: string | null;
+  max_new_issues_per_hour: number;
+}
+
+export interface IssueReportingStatus extends IssueReportingSettings {
+  token_configured: boolean;
+  token_env: string;
+  allowed_hosts: string[];
+  allowed_hosts_env: string;
+  problem: string | null;
+  dropped: number;
+}
+
+export interface IssueReportingCheck {
+  name: string;
+  ok: boolean;
+  detail: string | null;
+}
+
+export interface IssueReportingTestResult {
+  ok: boolean;
+  checks: IssueReportingCheck[];
+}
+
+export interface IssueReportPost {
+  id: number;
+  fingerprint: string;
+  action: "open" | "comment" | "reopen";
+  outcome: "ok" | "error" | "rate_limited";
+  issue_number: number | null;
+  issue_url: string | null;
+  error: string | null;
+  created_at: string;
+}
+
+export interface FailureFingerprint {
+  fingerprint: string;
+  kind: string;
+  where: string;
+  error_type: string;
+  first_seen: string;
+  last_seen: string;
+  total_count: number;
+  unreported_count: number;
+  issue_number: number | null;
+  issue_url: string | null;
+  last_posted_at: string | null;
+  next_attempt_at: string | null;
+}
+
+export interface IssueReportingActivity {
+  posts: IssueReportPost[];
+  fingerprints: FailureFingerprint[];
+}
