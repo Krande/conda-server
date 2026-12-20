@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.10.0 (2026-12-20)
+
+### Features
+
+- Report server failures as GitHub/Forgejo issues
+  ([#30](https://github.com/Krande/conda-server/pull/30),
+  [`d2d1532`](https://github.com/Krande/conda-server/commit/d2d1532b8087b219f4a3b8218be5c64e5b0381da))
+
+
 ## v0.9.3 (2026-12-19)
 
 ### Bug Fixes
