@@ -258,6 +258,92 @@ async def test_versions_marks_in_target_channel(app, client, stub_upstream):
     assert by_filename["hdf5-1.14.0-h0_0.conda"]["in_target_channel"] is False
 
 
+# -------- visibility of private channels ---------------------------------
+
+
+async def _seed_private_channel_with_hdf5(member: User | None = None) -> None:
+    """Private channel "hidden" holding hdf5 2.1.0, next to a public "open" one."""
+    sm = get_sessionmaker()
+    async with sm() as session:
+        for name, private in (("hidden", True), ("open", False)):
+            ch = Channel(name=name, storage_prefix=name, private=private)
+            session.add(ch)
+            await session.flush()
+            pkg = Package(channel_id=ch.id, name="hdf5")
+            session.add(pkg)
+            await session.flush()
+            session.add(
+                PackageVersion(
+                    package_id=pkg.id,
+                    version="2.1.0",
+                    build="h0_0",
+                    subdir="linux-64",
+                    filename="hdf5-2.1.0-h0_0.conda",
+                )
+            )
+            if private and member is not None:
+                session.add(ChannelMember(channel_id=ch.id, user_id=member.id, role="reader"))
+        await session.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("role", "is_member", "expected"),
+    [
+        ("user", False, ["open"]),
+        ("user", True, ["hidden", "open"]),
+        ("admin", False, ["hidden", "open"]),
+    ],
+)
+async def test_search_lists_only_visible_channels(
+    app, client, stub_upstream, role, is_member, expected
+):
+    _seed_upstream_with_one(stub_upstream, "hdf5")
+    user = await _seed_user(role=role)
+    await _seed_private_channel_with_hdf5(member=user if is_member else None)
+    client.cookies.set("session", make_session_cookie(user.subject))
+    resp = await client.get(
+        "/api/upstream/search?url=https://up.example&subdir=linux-64&name=hdf5",
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["packages"][0]["in_channels"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("package", ["hdf5", "not-upstream"])
+async def test_versions_hides_private_target_channel(app, client, stub_upstream, package):
+    """Hidden and missing targets answer alike, before anything is fetched."""
+    _seed_upstream_with_one(stub_upstream, "hdf5")
+    user = await _seed_user()
+    await _seed_private_channel_with_hdf5()
+    client.cookies.set("session", make_session_cookie(user.subject))
+    base = f"/api/upstream/versions?url=https://up.example&subdir=linux-64&name={package}"
+    hidden = await client.get(f"{base}&target_channel=hidden")
+    missing = await client.get(f"{base}&target_channel=no-such-channel")
+    assert hidden.status_code == 404, hidden.text
+    assert missing.status_code == 404, missing.text
+    assert hidden.json() == missing.json() == {"detail": "channel not found"}
+    assert stub_upstream.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("role", "is_member"), [("user", True), ("admin", False)])
+async def test_versions_marks_visible_private_target_channel(
+    app, client, stub_upstream, role, is_member
+):
+    _seed_upstream_with_one(stub_upstream, "hdf5")
+    user = await _seed_user(role=role)
+    await _seed_private_channel_with_hdf5(member=user if is_member else None)
+    client.cookies.set("session", make_session_cookie(user.subject))
+    resp = await client.get(
+        "/api/upstream/versions?url=https://up.example&subdir=linux-64&name=hdf5"
+        "&target_channel=hidden",
+    )
+    assert resp.status_code == 200, resp.text
+    owned = {v["filename"]: v["in_target_channel"] for v in resp.json()["versions"]}
+    assert owned == {"hdf5-2.1.0-h0_0.conda": True, "hdf5-1.14.0-h0_0.conda": False}
+
+
 # -------- import ---------------------------------------------------------
 
 
