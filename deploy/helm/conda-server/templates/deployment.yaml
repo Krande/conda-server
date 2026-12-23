@@ -151,6 +151,8 @@ spec:
               value: {{ .Values.app.cleanupIntervalSeconds | quote }}
             - name: CONDA_SERVER_CLEANUP__ABOUT_BACKFILL_PER_SWEEP
               value: {{ .Values.app.cleanupAboutBackfillPerSweep | quote }}
+            - name: CONDA_SERVER_UPSTREAM__ALLOWED_INTERNAL
+              value: {{ .Values.app.upstreamAllowedInternal | toJson | quote }}
             {{- with .Values.app.oidc.issuer }}
             - name: CONDA_SERVER_AUTH__OIDC__ISSUER
               value: {{ . | quote }}
