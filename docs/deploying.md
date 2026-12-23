@@ -68,6 +68,7 @@ All settings accept nested env vars with the `CONDA_SERVER_` prefix and
 | `CONDA_SERVER_AUTH__OIDC__CLIENT_SECRET` | _unset_ | |
 | `CONDA_SERVER_UPLOAD__MAX_FILE_BYTES` | `1 GiB` | Per-file cap on admin uploads. |
 | `CONDA_SERVER_UPLOAD__MAX_TOTAL_BYTES` | `4 GiB` | Per-request cap across all files. |
+| `CONDA_SERVER_UPSTREAM__ALLOWED_INTERNAL` | `[]` | JSON list of internal hosts and networks users may browse and import from. See [Upstream addresses](#upstream-addresses). |
 | `CONDA_SERVER_LOGGING__FORMAT` | `json` | `json` or `console`. |
 | `ISSUE_REPORT_TOKEN` | _unset_ | Token for [issue reporting](#issue-reporting). Not prefixed, never stored in the database. |
 | `ISSUE_REPORT_TOKEN_FILE` | _unset_ | Path to a file holding that token instead (a mounted secret). |
@@ -275,6 +276,40 @@ a `hostAliases` entry to the pod spec pointing the hostname at the
 ingress controller's cluster IP. Otherwise the server can't reach the
 OIDC issuer for discovery.
 
+## Upstream addresses
+
+Any signed-in user can browse an upstream channel by URL, and channel
+writers can import from one. The server makes those requests, so it only
+connects to **public** addresses for them. Loopback, private, link-local
+(cloud metadata included), shared (`100.64.0.0/10`), multicast and
+reserved addresses are refused, over IPv4 and IPv6 and on every redirect.
+
+To let users import from an internal channel, list its host or network:
+
+```bash
+CONDA_SERVER_UPSTREAM__ALLOWED_INTERNAL='["conda.internal.example", "10.20.0.0/16"]'
+```
+
+- A **host name** allows that exact name, whatever it resolves to. No
+  scheme, port or wildcard; write an international name in punycode.
+- A **network** (CIDR, or a single address) allows every name that
+  resolves into it.
+
+If the upstream redirects to another internal host, list that one too. An
+invalid entry stops the server at startup. In the Helm chart the setting is
+`app.upstreamAllowedInternal`.
+
+Mirror channels are not affected: only admins set a mirror's URL, and it
+may point to an internal address without being listed.
+
+**With an outgoing proxy** (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`), the
+proxy resolves the name and makes the connection, so the server can't check
+the address. A request that would go through the proxy is therefore refused
+unless its **host name is listed**, public hosts included. List the ones
+your users import from, such as `conda.anaconda.org`, and any host they
+redirect to. Hosts exempted by `NO_PROXY` are connected to directly and
+checked as above. Mirror channels use the proxy without this restriction.
+
 ## NetworkPolicy pitfalls (k8s)
 
 If you lock down pods with NetworkPolicy, a few non-obvious egress
@@ -420,8 +455,10 @@ request or job it reports on: failures are queued in memory and posted
 by a background task, which retries a failed post with exponential
 backoff (up to an hour). The panel lists the latest posts and their
 outcomes (posted, error, rate-limited) and the failures seen so far.
-If the in-memory queue overflows, further failures are dropped, and the
-panel shows how many.
+A failure is dropped when the in-memory queue overflows, or when the
+database still can't store it after a few retries; the panel shows how
+many. On shutdown, failures still queued are stored (for a few seconds
+at most) and posted after the next start.
 
 ## Rolling updates
 

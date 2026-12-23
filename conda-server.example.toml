@@ -53,6 +53,13 @@ interval_seconds = 3600
 # `conda-server backfill-about` command to do it on demand.
 about_backfill_per_sweep = 0
 
+[upstream]
+# Users may browse and import from any public address. Internal ones are
+# refused unless listed here, as a host name or as a network (CIDR). Behind an
+# outgoing proxy, public hosts have to be listed by name too; see
+# docs/deploying.md. Mirror channels are not affected.
+allowed_internal = []     # e.g. ["conda.internal.example", "10.20.0.0/16"]
+
 [logging]
 level = "INFO"
 format = "json"   # json | console

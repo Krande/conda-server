@@ -61,7 +61,6 @@ from conda_server.metrics import (
     UPLOAD_BYTES,
     UPLOADS_TOTAL,
 )
-from conda_server.mirror import _get_client as _shared_http_client
 from conda_server.mirror_listing import parse_conda_filename
 from conda_server.models import (
     Channel,
@@ -87,6 +86,8 @@ from conda_server.publish import (
     store_one_package,
 )
 from conda_server.storage import get_storage
+from conda_server.upstream_client import get_upstream_client
+from conda_server.upstream_repodata import UpstreamRepodata
 
 router = APIRouter(prefix="/channels", tags=["channels"])
 log = get_logger(__name__)
@@ -728,22 +729,9 @@ def _virtual_packages_for(subdirs: set[str]) -> list[rattler.GenericVirtualPacka
     return out
 
 
-# Module-level Gateway shared across import-preview requests in this
-# pod. rattler.Gateway holds parsed repodata in memory after the first
-# fetch; building a new Gateway per request would re-parse a few hundred
-# MB of repodata on every call (and OOM-killed the pod when multiple
-# platforms were toggled). Keeping one process-wide instance lets the
-# in-memory cache survive across requests for the lifetime of the pod.
-#: Where the solver's upstream-repodata cache lives.
-#:
-#: Under the platform temp directory rather than a hardcoded "/tmp" so a
-#: deployment can move it with TMPDIR. That matters more here than for
-#: the short-lived spool files: this cache holds parsed repodata for
-#: every upstream subdir a preview has touched, it is never pruned, and
-#: a large upstream contributes hundreds of megabytes per platform. On a
-#: container whose writable layer is subject to a fixed ephemeral-storage
-#: quota, an unbounded cache sharing that quota is a slow way to reach
-#: it, and pointing TMPDIR at a sized volume is how an operator opts out.
+# rattler.solve wants a Gateway. The upstream's repodata comes from an
+# UpstreamRepodata source, which the gateway doesn't cache, so this one stays
+# empty; its directory is under the temp directory so TMPDIR moves it.
 _GATEWAY: rattler.Gateway | None = None
 _GATEWAY_CACHE_DIR = pathlib.Path(tempfile.gettempdir()) / "rattler-cache"
 
@@ -780,11 +768,9 @@ async def import_preview(
 
     Mirror channels are rejected for the same reason as ``import``.
 
-    Network egress: the solve fetches the upstream's repodata into a
-    rattler cache under the temp directory (see ``_GATEWAY_CACHE_DIR``).
-    First call per pod for a given upstream subdir takes a few seconds;
-    subsequent calls are warm, at the cost of disk that is never
-    reclaimed short of restarting the pod.
+    Network egress: the upstream's repodata is fetched through
+    ``UpstreamRepodata``, which refuses non-public addresses. It is kept for
+    the solves of this request and dropped afterwards.
     """
     _ = name, user
     if channel.mirror_url:
@@ -841,39 +827,42 @@ async def import_preview(
     # full closure.
     records: list[Any] = []
     seen: set[tuple[str, str]] = set()
-    for spec, pick_subdir in spec_jobs:
-        if pick_subdir == "noarch":
-            target_subdirs = list(payload.target_platforms) or ["linux-64"]
-        else:
-            target_subdirs = [pick_subdir]
+    with UpstreamRepodata(upstream_url) as source:
+        for spec, pick_subdir in spec_jobs:
+            if pick_subdir == "noarch":
+                target_subdirs = list(payload.target_platforms) or ["linux-64"]
+            else:
+                target_subdirs = [pick_subdir]
 
-        for target_subdir in target_subdirs:
-            solve_subdirs = {target_subdir, "noarch"}
-            virtuals = _virtual_packages_for({target_subdir})
-            try:
-                batch = await rattler.solve(
-                    sources=[upstream_url],
-                    specs=[spec],
-                    gateway=gateway,
-                    platforms=sorted(solve_subdirs),
-                    virtual_packages=virtuals,
-                    timeout=_dt.timedelta(seconds=60),
-                )
-            except Exception as exc:
-                # rattler raises a SolverError with a structured "no
-                # candidates" message — surface it verbatim, prefixed
-                # with the failing spec + platform so the UI can
-                # pinpoint which pick broke.
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(f"solve failed for {spec!r} on {target_subdir}: {exc}"),
-                ) from exc
-            for r in batch:
-                key = (r.subdir, r.file_name)
-                if key in seen:
-                    continue
-                seen.add(key)
-                records.append(r)
+            for target_subdir in target_subdirs:
+                solve_subdirs = {target_subdir, "noarch"}
+                virtuals = _virtual_packages_for({target_subdir})
+                try:
+                    batch = await rattler.solve(
+                        sources=[source],
+                        specs=[spec],
+                        gateway=gateway,
+                        platforms=sorted(solve_subdirs),
+                        virtual_packages=virtuals,
+                        timeout=_dt.timedelta(seconds=60),
+                    )
+                except Exception as exc:
+                    if source.refused is not None:
+                        raise source.refused from exc
+                    # rattler raises a SolverError with a structured "no
+                    # candidates" message — surface it verbatim, prefixed
+                    # with the failing spec + platform so the UI can
+                    # pinpoint which pick broke.
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=(f"solve failed for {spec!r} on {target_subdir}: {exc}"),
+                    ) from exc
+                for r in batch:
+                    key = (r.subdir, r.file_name)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    records.append(r)
 
     direct_set = {(p.subdir, p.filename) for p in payload.packages}
     existing_result = await session.execute(
@@ -1097,7 +1086,7 @@ async def _run_import_job(
     sm = get_sessionmaker()
     upload_cfg = get_settings().upload
     storage = get_storage()
-    client = _shared_http_client()
+    client = get_upstream_client()
 
     # Mark the job running. A separate session — committed quickly so
     # the GET status endpoint can pick it up.
