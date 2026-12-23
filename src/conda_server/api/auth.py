@@ -10,6 +10,7 @@ in sync on every login so Authentik property changes propagate.
 
 from __future__ import annotations
 
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
@@ -62,12 +63,28 @@ def reset_oauth() -> None:
     _oauth = None
 
 
+def _local_path(target: str | None) -> str:
+    """Return ``target`` if it is a path on this server, else ``/``.
+
+    Browsers read ``\\`` as ``/`` and drop tabs and newlines from a URL, so
+    ``/\\host`` and ``/<tab>/host`` name another host just as ``//host`` does.
+    """
+    if (
+        not target
+        or not target.startswith("/")
+        or target.startswith(("//", "/\\"))
+        or any(unicodedata.category(c) == "Cc" for c in target)
+    ):
+        return "/"
+    return target
+
+
 @router.get("/login")
 async def login(request: Request, redirect: str | None = None):
     """Begin the OIDC authorization flow."""
     client = get_oauth().create_client(_PROVIDER)
-    if redirect:
-        request.session["post_login_redirect"] = redirect
+    # Always set, so that a value left by an abandoned login is not reused.
+    request.session["post_login_redirect"] = _local_path(redirect)
     callback_url = str(request.url_for("auth_callback"))
     return await client.authorize_redirect(request, callback_url)
 
@@ -95,7 +112,8 @@ async def callback(request: Request, session: SessionDep):
     await session.commit()
 
     request.session["sub"] = user.subject
-    post_login = request.session.pop("post_login_redirect", "/")
+    # Checked again: the cookie may predate the check in ``login``.
+    post_login = _local_path(request.session.pop("post_login_redirect", None))
     return RedirectResponse(post_login, status_code=status.HTTP_302_FOUND)
 
 

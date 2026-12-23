@@ -6,7 +6,13 @@ so tests run offline with no IdP.
 
 from __future__ import annotations
 
+import base64
+import json
+from urllib.parse import quote
+
 import pytest
+from itsdangerous import TimestampSigner
+from starlette.responses import RedirectResponse
 
 from conda_server.api import auth as auth_api
 from conda_server.config import get_settings, reset_settings
@@ -116,11 +122,6 @@ async def test_session_cookie_identifies_user(app, client):
         session.add(user)
         await session.commit()
 
-    import base64
-    import json
-
-    from itsdangerous import TimestampSigner
-
     secret = get_settings().auth.session_secret
     signer = TimestampSigner(secret)
     session_data = base64.b64encode(json.dumps({"sub": "authentik|zoe"}).encode()).decode()
@@ -177,3 +178,105 @@ async def test_callback_creates_user_and_sets_session(app, client, monkeypatch):
     me = await client.get("/api/auth/me", cookies=cookies)
     assert me.status_code == 200
     assert me.json()["subject"] == "authentik|new-user"
+
+
+# -------- post-login redirect --------------------------------------------
+
+
+@pytest.fixture
+def fake_oidc(monkeypatch):
+    """An OIDC client that skips the provider: login redirects, callback succeeds."""
+
+    class FakeClient:
+        async def authorize_redirect(self, request, callback_url):
+            return RedirectResponse("https://idp.example/authorize", status_code=302)
+
+        async def authorize_access_token(self, request):
+            return {"userinfo": {"sub": "sub-1", "email": "one@example.com"}}
+
+    class FakeOAuth:
+        def create_client(self, name):
+            return FakeClient()
+
+    monkeypatch.setattr(auth_api, "get_oauth", lambda: FakeOAuth())
+
+
+async def _login(client, query: str = "") -> None:
+    response = await client.get(f"/api/auth/login{query}")
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://idp.example/authorize"
+
+
+async def _callback_location(client) -> str:
+    response = await client.get("/api/auth/callback")
+    assert response.status_code == 302
+    return response.headers["location"]
+
+
+# Percent-encoded as they appear in the query string.
+REFUSED_REDIRECTS = [
+    "https://other.example",
+    "https%3A%2F%2Fother.example%2Fpath",
+    "https:other.example",
+    "//other.example",
+    "%2F%2Fother.example",
+    "///other.example",
+    "/%5Cother.example",
+    "%5C%5Cother.example",
+    "%5C/other.example",
+    "/%09/other.example",
+    "/%0A/other.example",
+    "/%0D/other.example",
+    "/%0D%0A%5Cother.example",
+    "%09//other.example",
+    "%20//other.example",
+    "/path%00",
+    "/path%1F",
+    "/path%7F",
+    "/path%C2%85",
+    "javascript:alert(1)",
+    "other.example",
+    "tokens",
+    "%252F%252Fother.example",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", REFUSED_REDIRECTS)
+async def test_login_ignores_redirect_that_is_not_a_local_path(client, fake_oidc, value):
+    await _login(client, f"?redirect={value}")
+    assert await _callback_location(client) == "/"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/",
+        "/tokens",
+        "/admin/audit",
+        "/channels/a%20b/packages/c",
+        "/search?q=a%26b&next=https://other.example//x#section-2",
+    ],
+)
+async def test_login_returns_to_local_path(client, fake_oidc, path):
+    await _login(client, f"?redirect={quote(path, safe='')}")
+    assert await _callback_location(client) == path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["https://other.example", "//other.example", "/\\other.example"])
+async def test_callback_ignores_bad_redirect_already_in_session(client, fake_oidc, value):
+    """A cookie signed before the value was checked at login can still hold one."""
+    signer = TimestampSigner(get_settings().auth.session_secret)
+    data = base64.b64encode(json.dumps({"post_login_redirect": value}).encode())
+    client.cookies.set("session", signer.sign(data).decode())
+    assert await _callback_location(client) == "/"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["", "?redirect=", "?redirect=//other.example"])
+async def test_login_drops_redirect_of_an_abandoned_login(client, fake_oidc, query):
+    await _login(client, "?redirect=/tokens")
+    await _login(client, query)
+    assert await _callback_location(client) == "/"

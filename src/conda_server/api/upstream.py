@@ -35,10 +35,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from conda_server.auth import current_user
+from conda_server.auth import current_user, visible_channel_or_404, visible_channels_stmt
 from conda_server.db import SessionDep
 from conda_server.logging import get_logger
-from conda_server.models import Channel, Package, PackageVersion, User
+from conda_server.models import Package, PackageVersion, User
 from conda_server.upstream_client import get_upstream_client
 
 router = APIRouter(prefix="/upstream", tags=["upstream"])
@@ -210,7 +210,6 @@ async def upstream_search(
     ),
 ) -> UpstreamSearchResult:
     """Substring-match upstream package names from the CEP-16 shards index."""
-    _ = user  # auth check via the dep
     if subdir not in VALID_SUBDIRS:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid subdir")
     upstream_url = _normalize_url(url)
@@ -231,16 +230,17 @@ async def upstream_search(
             if len(matched_names) < _MAX_SEARCH_RESULTS:
                 matched_names.append(shard_name.decode("utf-8", errors="replace"))
 
-    # Cross-reference with our local non-mirror channels so the UI can
-    # signal duplicates ("already in: my-channel, other-channel").
+    # Cross-reference with the local non-mirror channels the caller may see,
+    # so the UI can signal duplicates ("already in: my-channel, other-channel").
     in_channels_by_name: dict[str, list[str]] = {n: [] for n in matched_names}
     if matched_names:
+        visible = visible_channels_stmt(user).subquery()
         result = await session.execute(
-            select(Package.name, Channel.name.label("channel_name"))
-            .join(Channel, Channel.id == Package.channel_id)
+            select(Package.name, visible.c.name.label("channel_name"))
+            .join(visible, visible.c.id == Package.channel_id)
             .where(
                 Package.name.in_(matched_names),
-                Channel.mirror_url.is_(None),
+                visible.c.mirror_url.is_(None),
             )
         )
         for pkg_name, channel_name in result:
@@ -272,10 +272,12 @@ async def upstream_versions(
     ),
 ) -> UpstreamVersionsResult:
     """Enumerate every published version + build of a single upstream package."""
-    _ = user
     if subdir not in VALID_SUBDIRS:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid subdir")
     upstream_url = _normalize_url(url)
+    # Resolved before any upstream request, so that the answer for a hidden or
+    # missing channel doesn't depend on the package or the upstream.
+    target = await visible_channel_or_404(session, target_channel, user) if target_channel else None
 
     shards = await _fetch_shards_index(upstream_url, subdir)
     sha_bytes = shards.get(name.encode("utf-8"))
@@ -327,12 +329,11 @@ async def upstream_versions(
     truncated = len(out) > _MAX_VERSIONS_PER_PACKAGE
     out = out[:_MAX_VERSIONS_PER_PACKAGE]
 
-    if target_channel and out:
+    if target is not None and out:
         existing = await session.execute(
             select(PackageVersion.filename, PackageVersion.subdir)
             .join(Package, Package.id == PackageVersion.package_id)
-            .join(Channel, Channel.id == Package.channel_id)
-            .where(Channel.name == target_channel, Package.name == name)
+            .where(Package.channel_id == target.id, Package.name == name)
         )
         owned = {(s, f) for f, s in existing}
         for v in out:
