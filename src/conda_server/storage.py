@@ -8,7 +8,7 @@ so tests can substitute in-memory or fake implementations.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -84,19 +84,24 @@ class Storage(ABC):
     @abstractmethod
     async def delete(self, key: str) -> None: ...
 
-    async def delete_prefix(self, prefix: str) -> int:
+    async def delete_prefix(
+        self, prefix: str, *, may_delete: Callable[[str], Awaitable[bool]] | None = None
+    ) -> int:
         """Remove every object under ``prefix``. Returns the count deleted.
+
+        ``may_delete`` is asked about each key right before it is deleted;
+        the key is kept if it returns False, and an exception from it
+        stops the whole wipe.
 
         Default implementation enumerates via ``list`` and calls ``delete``
         on each key. Backends with a native bulk-delete API (S3's
         DeleteObjects, etc.) can override for ~50x throughput on large
         channels.
 
-        Per-key failures (NoSuchKey from a stale directory marker, a
-        racing concurrent delete, transient 503) are logged and skipped
-        rather than aborting the whole wipe — the caller's intent is
-        "leave nothing under this prefix" and one phantom entry shouldn't
-        keep gigabytes of real data orphaned.
+        A key that is already gone (a stale directory marker, a racing
+        concurrent delete) counts as deleted. Any other per-key failure
+        (transient 503) is logged and skipped so the rest still goes, and
+        raises ``RuntimeError`` at the end: the prefix is not empty yet.
         """
         import logging
 
@@ -104,6 +109,8 @@ class Storage(ABC):
         deleted = 0
         failed = 0
         async for meta in self.list(prefix):
+            if may_delete is not None and not await may_delete(meta.key):
+                continue
             try:
                 await self.delete(meta.key)
                 deleted += 1
@@ -119,11 +126,8 @@ class Storage(ABC):
                     exc_info=True,
                 )
         if failed:
-            log.warning(
-                "delete_prefix: %d/%d objects failed under prefix=%r",
-                failed,
-                deleted + failed,
-                prefix,
+            raise RuntimeError(
+                f"{failed} of {deleted + failed} objects under {prefix!r} could not be deleted"
             )
         return deleted
 
