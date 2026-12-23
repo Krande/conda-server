@@ -25,6 +25,7 @@ from conda_server.api import (
     upstream,
 )
 from conda_server.api import issue_reporting as issue_reporting_api
+from conda_server.cache_control import CacheControlMiddleware
 from conda_server.cleanup import cleanup_loop
 from conda_server.config import get_settings
 from conda_server.db import dispose_engine
@@ -95,6 +96,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    app.add_middleware(CacheControlMiddleware)
     app.add_middleware(
         SessionMiddleware,
         secret_key=settings.auth.session_secret,
