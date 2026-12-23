@@ -42,6 +42,13 @@ from conda_server.backfill import (
     backfill_about_batch,
     count_pending,
 )
+from conda_server.channel_storage import (
+    PrefixTaken,
+    ensure_prefix_free,
+    normalize_prefix,
+    run_wipe,
+    storage_prefix_lock,
+)
 from conda_server.config import get_settings
 from conda_server.db import SessionDep, get_sessionmaker
 from conda_server.indexer import (
@@ -59,6 +66,7 @@ from conda_server.mirror_listing import parse_conda_filename
 from conda_server.models import (
     Channel,
     ChannelMember,
+    ChannelStorageWipe,
     ImportJob,
     MaintenanceJob,
     Package,
@@ -196,32 +204,45 @@ async def create_channel(
     session: SessionDep,
     admin: Annotated[User, Depends(require_admin)],
 ) -> ChannelOut:
-    existing = await session.execute(select(Channel).where(Channel.name == payload.name))
-    if existing.scalar_one_or_none() is not None:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="channel exists")
-    channel = Channel(
-        name=payload.name,
-        description=payload.description,
-        private=payload.private,
-        storage_prefix=payload.storage_prefix or payload.name,
-        mirror_url=payload.mirror_url.rstrip("/") if payload.mirror_url else None,
-        mirror_cache_seconds=payload.mirror_cache_seconds,
-    )
-    session.add(channel)
-    await session.flush()
-    # The creating admin is auto-enrolled as the channel's first owner so
-    # non-server-admin users get a working management surface after
-    # admin-driven channel creation. Server-admins bypass per-channel
-    # rules anyway, but the row makes the ownership fact explicit.
-    session.add(ChannelMember(channel_id=channel.id, user_id=admin.id, role="owner"))
-    await audit.record(
-        session,
-        admin,
-        "channel.create",
-        channel_name=channel.name,
-        meta={"private": channel.private, "mirror_url": channel.mirror_url},
-    )
-    await session.commit()
+    try:
+        storage_prefix = normalize_prefix(payload.storage_prefix or payload.name)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    # Up to the commit, so that of two overlapping creates the second one
+    # sees the first.
+    async with storage_prefix_lock(session):
+        existing = await session.execute(select(Channel).where(Channel.name == payload.name))
+        if existing.scalar_one_or_none() is not None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="channel exists")
+        try:
+            await ensure_prefix_free(session, storage_prefix)
+        except PrefixTaken as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        channel = Channel(
+            name=payload.name,
+            description=payload.description,
+            private=payload.private,
+            storage_prefix=storage_prefix,
+            mirror_url=payload.mirror_url.rstrip("/") if payload.mirror_url else None,
+            mirror_cache_seconds=payload.mirror_cache_seconds,
+        )
+        session.add(channel)
+        await session.flush()
+        # The creating admin is auto-enrolled as the channel's first owner so
+        # non-server-admin users get a working management surface after
+        # admin-driven channel creation. Server-admins bypass per-channel
+        # rules anyway, but the row makes the ownership fact explicit.
+        session.add(ChannelMember(channel_id=channel.id, user_id=admin.id, role="owner"))
+        await audit.record(
+            session,
+            admin,
+            "channel.create",
+            channel_name=channel.name,
+            meta={"private": channel.private, "mirror_url": channel.mirror_url},
+        )
+        await session.commit()
     await session.refresh(channel)
     return _channel_out(channel, my_role="admin")
 
@@ -249,44 +270,16 @@ async def delete_channel(
     # Cascade via relationships — Package + PackageVersion + ChannelMember
     # rows all go. Blob cleanup runs in the background after the commit:
     # listing + deleting thousands of conda-forge mirror objects can take
-    # minutes, and we don't want the HTTP response to hang on that. If
-    # the background task fails halfway, the DB row is already gone —
-    # orphan bytes in storage are a cleanable nuisance, not a correctness
-    # bug.
-    channel_name = channel.name
-    storage_prefix = channel.storage_prefix
-    await session.delete(channel)
-    await audit.record(session, user, "channel.delete", channel_name=channel_name)
-    await session.commit()
-    background.add_task(_wipe_channel_storage, channel_name, storage_prefix)
-
-
-async def _wipe_channel_storage(channel_name: str, storage_prefix: str) -> None:
-    """Remove every object under a channel's storage prefix.
-
-    Runs detached from the request so a large mirror cache (tens of
-    thousands of .conda + shard files) doesn't hang the deletion
-    response. Errors are logged, not raised — the DB row is already gone
-    and there's no user waiting.
-    """
-    prefix = storage_prefix.strip("/") + "/"
-    try:
-        storage = get_storage()
-        deleted = await storage.delete_prefix(prefix)
-        log.info(
-            "channel.storage_wiped",
-            channel=channel_name,
-            prefix=prefix,
-            deleted=deleted,
-        )
-    except Exception as exc:
-        report_exception(exc, kind="job", where="channel storage wipe")
-        log.exception(
-            "channel.storage_wipe_failed",
-            channel=channel_name,
-            prefix=prefix,
-            error=str(exc),
-        )
+    # minutes, and we don't want the HTTP response to hang on that. The
+    # wipe is recorded in the same transaction: until it has finished, in
+    # this process or a later one, no new channel can use the prefix.
+    wipe = ChannelStorageWipe(channel_name=channel.name, storage_prefix=channel.storage_prefix)
+    async with storage_prefix_lock(session):
+        await session.delete(channel)
+        session.add(wipe)
+        await audit.record(session, user, "channel.delete", channel_name=wipe.channel_name)
+        await session.commit()
+    background.add_task(run_wipe, wipe.id)
 
 
 @router.post("/{name}/reindex", status_code=status.HTTP_202_ACCEPTED)
