@@ -18,6 +18,10 @@ A failed post is retried with exponential backoff; every attempt's
 outcome is recorded for the admin panel. State lives in the database,
 so several pods share dedup, the cap, and the backoff; a short lease on
 the fingerprint row stops two pods posting the same one at once.
+
+Until step 2 commits, a failure exists only in memory. A database error
+there is retried a few times before the failure is dropped, and stopping
+the worker stores what is still queued, for the next flush to post.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ import asyncio
 import contextlib
 import hashlib
 import traceback as tb_module
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -64,6 +68,13 @@ NAMES_TTL = timedelta(minutes=5)
 POSTS_TTL = timedelta(days=30)
 #: Fingerprints flushed per tick: bounds how long one tick can take.
 FLUSH_BATCH = 20
+#: Seconds between attempts to read the settings when the worker starts.
+STARTUP_RETRY = 10.0
+#: Seconds to wait before each retry of storing a failure; then it's dropped.
+STORE_RETRY_DELAYS = (1.0, 5.0, 30.0)
+#: Seconds a stopping worker gives the step in progress to finish, and then
+#: again to storing what is still queued.
+SHUTDOWN_GRACE = 5.0
 
 _REPORTED_ATTR = "_conda_server_failure_reported"
 
@@ -108,6 +119,8 @@ class Reporter:
     _names: dict[str, list[str]] = field(default_factory=dict)
     _names_at: datetime | None = None
     _last_prune: datetime | None = None
+    #: Taken off the queue by the worker, not yet stored or dropped.
+    _unsaved: Failure | None = None
     dropped: int = 0
 
     # -- capture (request/job side) ----------------------------------------
@@ -132,35 +145,111 @@ class Reporter:
         self._names = {}
         self._names_at = None
         self._last_prune = None
+        self._unsaved = None
         self.enabled = False
         self.dropped = 0
 
     # -- worker ------------------------------------------------------------
 
     async def run(self) -> None:
-        """Process the queue and flush pending repeats, forever."""
-        await self.refresh_enabled()
-        last_flush = _now()
+        """Process the queue and flush pending repeats, until cancelled."""
+        try:
+            await self._work()
+        except asyncio.CancelledError:
+            await self._finish(asyncio.create_task(self._store_unsaved()))
+            raise
+
+    async def _work(self) -> None:
         while True:
             try:
-                failure = await asyncio.wait_for(self.queue.get(), timeout=FLUSH_INTERVAL)
-            except TimeoutError:
-                failure = None
+                await self._step(self.refresh_enabled())
+                break
+            except Exception:
+                log.exception("issue_report.worker_error")
+            await asyncio.sleep(STARTUP_RETRY)
+
+        last_flush = _now()
+        while True:
+            with contextlib.suppress(TimeoutError):
+                self._unsaved = await asyncio.wait_for(self.queue.get(), timeout=FLUSH_INTERVAL)
             try:
-                if failure is not None:
-                    await self.process(failure)
+                if self._unsaved is not None:
+                    stored = await self._store_with_retry(self._unsaved)
+                    if stored is not None:
+                        await self._step(self._post(*stored))
                 if (_now() - last_flush).total_seconds() >= FLUSH_INTERVAL:
                     last_flush = _now()
-                    await self.refresh_enabled()
-                    await self.flush()
-            except asyncio.CancelledError:
-                raise
+                    await self._step(self.refresh_enabled())
+                    await self._step(self.flush())
             except Exception:
                 # The reporter must never be the thing that crash-loops.
                 log.exception("issue_report.worker_error")
 
+    async def _step[T](self, coro: Coroutine[Any, Any, T]) -> T:
+        """Await ``coro`` so that cancelling the worker doesn't cut it off.
+
+        A cancellation in the middle of a database call discards the
+        connection, and the cleanup that then fails replaces the
+        CancelledError; between creating an issue and recording it, it gets
+        the same failure posted again. So the step runs in its own task and
+        has ``SHUTDOWN_GRACE`` to finish. Either way the cancellation goes on
+        from here, whatever the step makes of it.
+        """
+        task = asyncio.create_task(coro)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await self._finish(task)
+            raise
+
+    async def _finish(self, task: asyncio.Task[Any]) -> None:
+        """Give ``task`` a bounded time to end; never raises its error."""
+        await asyncio.wait({task}, timeout=SHUTDOWN_GRACE)
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=1)
+        if task.done() and not task.cancelled() and (exc := task.exception()):
+            log.warning("issue_report.step_failed_at_shutdown", error=type(exc).__name__)
+
+    async def _store_with_retry(self, failure: Failure) -> tuple[int, IssueReportConfig] | None:
+        for delay in (*STORE_RETRY_DELAYS, None):
+            try:
+                return await self._step(self._store(failure))
+            except Exception:
+                if self._unsaved is None:
+                    # Failed after the commit: stored, and the flush posts it.
+                    log.exception("issue_report.worker_error")
+                    return None
+                if delay is None:
+                    self._unsaved = None
+                    self.dropped += 1
+                    log.exception("issue_report.dropped", kind=failure.kind)
+                    return None
+                log.warning("issue_report.store_retry", delay=delay, exc_info=True)
+            await asyncio.sleep(delay)
+        return None
+
+    async def _store_unsaved(self) -> None:
+        """Store, without posting, what a stopping worker still holds."""
+        pending = [self._unsaved] if self._unsaved is not None else []
+        while not self.queue.empty():
+            pending.append(self.queue.get_nowait())
+        self._unsaved = None
+        lost = len(pending)
+        try:
+            for failure in pending:
+                try:
+                    await self._store(failure)
+                    lost -= 1
+                except Exception:
+                    log.exception("issue_report.worker_error")
+        finally:
+            if lost:
+                self.dropped += lost
+                log.warning("issue_report.lost_at_shutdown", count=lost)
+
     async def drain(self) -> None:
-        """Process everything queued, then flush (tests, shutdown)."""
+        """Process everything queued, then flush (tests)."""
         while self._queue is not None and not self._queue.empty():
             await self.process(self._queue.get_nowait())
         await self.flush()
@@ -172,12 +261,20 @@ class Reporter:
         return cfg
 
     async def process(self, failure: Failure) -> None:
-        """Scrub, fingerprint and count one failure, then try to post it."""
+        """Store one failure, then try to post it."""
+        stored = await self._store(failure)
+        if stored is not None:
+            await self._post(*stored)
+
+    async def _store(self, failure: Failure) -> tuple[int, IssueReportConfig] | None:
+        """Scrub, fingerprint and count one failure. Returns the row to post,
+        or ``None`` when reporting is off."""
         async with get_sessionmaker()() as session:
             cfg = await load_config(session)
         self.enabled = cfg.enabled
         if not cfg.enabled:
-            return
+            self._forget(failure)
+            return None
 
         scrubber = await self._scrubber()
         message = scrubber.scrub(failure.shape.message)
@@ -224,10 +321,16 @@ class Reporter:
             row.last_message = message
             row.last_traceback = trace
             await session.commit()
+            # Before the session closes: an error there mustn't count it twice.
+            self._forget(failure)
             row_id = row.id
 
         log.info("issue_report.failure", fingerprint=fp, kind=failure.kind, where=failure.where)
-        await self._post(row_id, cfg)
+        return row_id, cfg
+
+    def _forget(self, failure: Failure) -> None:
+        if self._unsaved is failure:
+            self._unsaved = None
 
     async def flush(self) -> None:
         """Post what's due: repeats whose hour has passed, new fingerprints

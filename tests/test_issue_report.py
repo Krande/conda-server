@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -12,6 +14,7 @@ import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from conda_server.db import get_sessionmaker
 from conda_server.issue_report import reporter as reporter_module
@@ -596,8 +599,6 @@ async def test_issue_links_from_the_forge_must_be_http(app, forge, clock, monkey
 
 async def test_background_worker_posts_queued_failures(app, forge):
     """The lifespan's worker loop, not just drain(), picks failures up."""
-    import asyncio
-
     await _configure()
     task = asyncio.create_task(reporter.run())
     try:
@@ -612,6 +613,203 @@ async def test_background_worker_posts_queued_failures(app, forge):
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+
+@contextlib.asynccontextmanager
+async def _worker(timeout: float = 5.0):
+    """Run the worker; on exit cancel it and require that it ends in time."""
+    task = asyncio.create_task(reporter.run())
+    try:
+        yield task
+    finally:
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        assert done, "the cancelled worker did not end"
+        assert task.cancelled()
+
+
+async def _until(condition: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.001)
+
+
+async def _rows() -> list[FailureFingerprint]:
+    async with get_sessionmaker()() as session:
+        return list((await session.execute(select(FailureFingerprint))).scalars())
+
+
+def _failing(real: Callable[..., Any], times: int) -> tuple[Callable[..., Any], list[None]]:
+    """``real``, but its first ``times`` calls raise a database error."""
+    calls: list[None] = []
+
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        calls.append(None)
+        if len(calls) <= times:
+            raise OperationalError("SELECT 1", {}, Exception("connection lost"))
+        return await real(*args, **kwargs)
+
+    return wrapper, calls
+
+
+async def test_worker_cancelled_while_recording_a_post(app, forge, monkeypatch):
+    """Cancelled between creating the issue and recording it: the worker
+    records it, then ends. The next flush has nothing to post again."""
+    recording = asyncio.Event()
+    real = reporter_module.Reporter._record
+
+    async def record(self: Any, *args: Any) -> None:
+        recording.set()
+        await asyncio.sleep(0)
+        await real(self, *args)
+
+    monkeypatch.setattr(reporter_module.Reporter, "_record", record)
+    await _configure()
+    async with _worker():
+        await _until(lambda: reporter.enabled and reporter._queue is not None)
+        _raise_in_reindex("cancelled while recording")
+        await asyncio.wait_for(recording.wait(), 5)
+
+    (row,) = await _rows()
+    assert (row.issue_number, row.unreported_count) == (1, 0)
+    await reporter.flush()
+    assert len(forge.issues) == 1
+    assert forge.issues[1]["comments"] == []
+
+
+async def test_worker_ends_when_cleanup_fails_after_cancel(app, forge, monkeypatch):
+    """A step that outlives the grace is cancelled; a database error in its
+    cleanup must not replace the cancellation and keep the worker alive."""
+    posting = asyncio.Event()
+
+    async def stuck(self: Any, *_a: Any) -> None:
+        posting.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise OperationalError("UPDATE x", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(reporter_module, "SHUTDOWN_GRACE", 0.05, raising=False)
+    monkeypatch.setattr(reporter_module.Reporter, "_post", stuck)
+    await _configure()
+    async with _worker():
+        await _until(lambda: reporter._queue is not None)
+        _raise_in_reindex("stuck")
+        await asyncio.wait_for(posting.wait(), 5)
+
+
+async def test_worker_shutdown_is_bounded_when_the_database_hangs(app, forge, monkeypatch):
+    """Not even a step that ignores its cancellation holds up the shutdown."""
+    storing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hang(*_a: Any) -> None:
+        storing.set()
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    monkeypatch.setattr(reporter_module, "SHUTDOWN_GRACE", 0.05, raising=False)
+    monkeypatch.setattr(reporter_module, "load_config", hang)
+    reporter.enabled = True
+    try:
+        async with _worker():
+            await asyncio.wait_for(storing.wait(), 5)
+            _raise_in_reindex("queued")
+    finally:
+        release.set()
+
+
+async def test_worker_survives_a_database_error_at_startup(app, forge, monkeypatch):
+    await _configure()
+    reporter.enabled = False
+    flaky, _ = _failing(reporter_module.load_config, times=1)
+    monkeypatch.setattr(reporter_module, "load_config", flaky)
+    monkeypatch.setattr(reporter_module, "STARTUP_RETRY", 0, raising=False)
+    async with _worker() as task:
+        await _until(lambda: reporter.enabled or task.done())
+        assert not task.done()
+        _raise_in_reindex("after the error")
+        await _until(lambda: bool(forge.issues))
+
+
+async def test_worker_retries_storing_a_failure(app, forge, monkeypatch):
+    await _configure()
+    monkeypatch.setattr(reporter_module, "STORE_RETRY_DELAYS", (0, 0), raising=False)
+    async with _worker():
+        await _until(lambda: reporter._queue is not None)
+        flaky, calls = _failing(reporter_module.load_config, times=2)
+        monkeypatch.setattr(reporter_module, "load_config", flaky)
+        _raise_in_reindex("stored on the third attempt")
+        await _until(lambda: len(calls) >= 3)
+    (row,) = await _rows()
+    assert row.total_count == 1
+    assert reporter.dropped == 0
+
+
+async def test_worker_drops_a_failure_that_can_never_be_stored(app, forge, monkeypatch):
+    """Retries are bounded, and the failure behind it still gets through."""
+    real = reporter_module.fingerprint
+    attempts: list[None] = []
+
+    def poisoned(shape: Any, *, where: str) -> str:
+        if "poison" in shape.message:
+            attempts.append(None)
+            raise ValueError("can't be stored")
+        return real(shape, where=where)
+
+    monkeypatch.setattr(reporter_module, "fingerprint", poisoned)
+    monkeypatch.setattr(reporter_module, "STORE_RETRY_DELAYS", (0, 0), raising=False)
+    await _configure()
+    async with _worker():
+        await _until(lambda: reporter._queue is not None)
+        _raise_in_reindex("poison")
+        _raise_in_reindex("harmless")
+        await _until(lambda: bool(forge.issues))
+    assert len(attempts) == 3
+    assert reporter.dropped == 1
+    assert len(await _rows()) == 1
+
+
+async def test_worker_does_not_recount_after_an_error_past_the_commit(app, forge, monkeypatch):
+    real = reporter_module.Reporter._store
+    calls: list[None] = []
+
+    async def store(self: Any, failure: Any) -> Any:
+        await real(self, failure)
+        calls.append(None)
+        raise OperationalError("ROLLBACK", {}, Exception("connection lost"))
+
+    monkeypatch.setattr(reporter_module.Reporter, "_store", store)
+    monkeypatch.setattr(reporter_module, "STORE_RETRY_DELAYS", (0, 0))
+    await _configure()
+    async with _worker():
+        await _until(lambda: reporter._queue is not None)
+        _raise_in_reindex("stored once")
+        await _until(lambda: bool(calls) and reporter._unsaved is None)
+    assert len(calls) == 1
+    assert (await _rows())[0].total_count == 1
+
+
+async def test_worker_stores_queued_failures_when_cancelled(app, forge, monkeypatch):
+    """Cancelled while it waits to retry one failure, with another queued:
+    both are stored, and posted by the next flush."""
+    await _configure()
+    async with _worker():
+        await _until(lambda: reporter._queue is not None)
+        flaky, calls = _failing(reporter_module.load_config, times=1)
+        monkeypatch.setattr(reporter_module, "load_config", flaky)
+        _raise_in_reindex("first")
+        await _until(lambda: bool(calls))
+        _raise_in_reindex("second")
+        try:
+            raise ValueError("third")
+        except ValueError as exc:
+            report_exception(exc, kind="job", where="job-a")
+    assert forge.issues == {}
+    assert sum(r.total_count for r in await _rows()) == 3
+    await reporter.flush()
+    assert len(forge.issues) == len(await _rows())
 
 
 async def test_background_reindex_failure_is_reported(app, forge, clock, monkeypatch):

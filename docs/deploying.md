@@ -420,8 +420,10 @@ request or job it reports on: failures are queued in memory and posted
 by a background task, which retries a failed post with exponential
 backoff (up to an hour). The panel lists the latest posts and their
 outcomes (posted, error, rate-limited) and the failures seen so far.
-If the in-memory queue overflows, further failures are dropped, and the
-panel shows how many.
+A failure is dropped when the in-memory queue overflows, or when the
+database still can't store it after a few retries; the panel shows how
+many. On shutdown, failures still queued are stored (for a few seconds
+at most) and posted after the next start.
 
 ## Rolling updates
 
