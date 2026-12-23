@@ -49,6 +49,12 @@ app:
   # admin page has an on-demand button for the same work.
   cleanupAboutBackfillPerSweep: 0
 
+  # Internal hosts and networks (CIDR) users may browse and import from,
+  # e.g. ["conda.internal.example", "10.20.0.0/16"]. Public addresses need
+  # no entry, except behind an outgoing proxy; see "Upstream addresses" in
+  # docs/deploying.md. Mirror channels are not affected.
+  upstreamAllowedInternal: []
+
   # "json" for log-aggregator-friendly output, "console" for human dev.
   logFormat: json
 

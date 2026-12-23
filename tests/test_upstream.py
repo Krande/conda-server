@@ -17,8 +17,8 @@ import pytest
 import zstandard
 from sqlalchemy import select
 
-from conda_server import mirror
 from conda_server import storage as storage_module
+from conda_server import upstream_client
 from conda_server.db import get_sessionmaker
 from conda_server.models import Channel, ChannelMember, Package, PackageVersion, User
 from conda_server.storage import LocalStore, ObstoreStorage
@@ -96,9 +96,9 @@ def stub_upstream():
     upstream_api._shards_cache.clear()
     up = _Upstream()
     client = httpx.AsyncClient(transport=httpx.MockTransport(up.respond))
-    mirror.set_http_client(client)
+    upstream_client.set_upstream_client(client)
     yield up
-    mirror.set_http_client(None)
+    upstream_client.set_upstream_client(None)
     upstream_api._shards_cache.clear()
 
 

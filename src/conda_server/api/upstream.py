@@ -38,8 +38,8 @@ from sqlalchemy import select
 from conda_server.auth import current_user, visible_channel_or_404, visible_channels_stmt
 from conda_server.db import SessionDep
 from conda_server.logging import get_logger
-from conda_server.mirror import _get_client
 from conda_server.models import Package, PackageVersion, User
+from conda_server.upstream_client import get_upstream_client
 
 router = APIRouter(prefix="/upstream", tags=["upstream"])
 log = get_logger(__name__)
@@ -141,7 +141,7 @@ async def _fetch_shards_index(upstream_url: str, subdir: str) -> dict[bytes, byt
             return cached[1]
 
     url = _shards_index_url(upstream_url, subdir)
-    client = _get_client()
+    client = get_upstream_client()
     try:
         resp = await client.get(url)
     except httpx.HTTPError as exc:
@@ -179,7 +179,7 @@ async def _fetch_shards_index(upstream_url: str, subdir: str) -> dict[bytes, byt
 async def _fetch_shard(upstream_url: str, subdir: str, sha_hex: str) -> dict[str, Any] | None:
     """Fetch + decode one per-name shard. Returns None on 404."""
     url = _shard_url(upstream_url, subdir, sha_hex)
-    client = _get_client()
+    client = get_upstream_client()
     try:
         resp = await client.get(url)
     except httpx.HTTPError as exc:

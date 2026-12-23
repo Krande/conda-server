@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ipaddress
+import re
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -96,6 +98,58 @@ class CleanupSettings(BaseSettings):
     about_backfill_per_sweep: int = 0
 
 
+_HOST_NAME = re.compile(r"(?!-)[a-z0-9_-]+(\.[a-z0-9_-]+)*")
+_NUMERIC_LABEL = re.compile(r"\d+|0x[0-9a-f]*")
+
+
+class UpstreamSettings(BaseModel):
+    """Limits on the upstream URLs users supply (browse, preview, import).
+
+    A plain model, not ``BaseSettings``: as a section of ``Settings`` that
+    would also read the unprefixed ``ALLOWED_INTERNAL`` variable.
+    """
+
+    # Host names and networks (CIDR, or a single address) those URLs may lead
+    # to although they aren't public. A name allows whatever it resolves to.
+    allowed_internal: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_internal")
+    @classmethod
+    def _check_entries(cls, entries: list[str]) -> list[str]:
+        cleaned = [entry.strip().lower().rstrip(".") for entry in entries]
+        for entry in cleaned:
+            try:
+                ipaddress.ip_network(entry)
+                continue
+            except ValueError as exc:
+                reason = str(exc)
+            # A name can't end in a number: that is a mistyped address.
+            if not _HOST_NAME.fullmatch(entry) or _NUMERIC_LABEL.fullmatch(
+                entry.rsplit(".", 1)[-1]
+            ):
+                raise ValueError(
+                    f"{entry!r} is neither a host name (without scheme, port or wildcard; "
+                    f"punycode if international) nor a network: {reason}"
+                )
+        return cleaned
+
+    @property
+    def networks(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        return [ipaddress.ip_network(e) for e in self.allowed_internal if not self._is_host(e)]
+
+    @property
+    def hosts(self) -> set[str]:
+        return {e for e in self.allowed_internal if self._is_host(e)}
+
+    @staticmethod
+    def _is_host(entry: str) -> bool:
+        try:
+            ipaddress.ip_network(entry)
+        except ValueError:
+            return True
+        return False
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="CONDA_SERVER_",
@@ -114,6 +168,7 @@ class Settings(BaseSettings):
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     upload: UploadSettings = Field(default_factory=UploadSettings)
     cleanup: CleanupSettings = Field(default_factory=CleanupSettings)
+    upstream: UpstreamSettings = Field(default_factory=UpstreamSettings)
 
     @classmethod
     def settings_customise_sources(

@@ -7,11 +7,11 @@ from datetime import UTC
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
-from conda_server import __version__
+from conda_server import __version__, upstream_client
 from conda_server.api import about as about_api
 from conda_server.api import audit as audit_api
 from conda_server.api import auth as auth_api
@@ -46,6 +46,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+        await upstream_client.shutdown()
         await dispose_engine()
 
 
@@ -102,6 +103,10 @@ def create_app() -> FastAPI:
     )
     # Outermost of ours: sees every unhandled exception, reports it, re-raises.
     app.add_middleware(FailureReportMiddleware)
+
+    @app.exception_handler(upstream_client.UpstreamNotAllowed)
+    async def _upstream_not_allowed(_: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     app.include_router(health.router)
     # Prometheus scrape target. Registered before the SPA fallback so it
