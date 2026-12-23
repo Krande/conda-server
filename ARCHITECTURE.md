@@ -161,8 +161,19 @@ committed as it goes, so a pass that is interrupted keeps what it already read.
 - `User` — id, subject (OIDC), email, role
 - `ApiKey` — user_id, key_hash, description, expires_at
 - `Channel` — name, description, private, storage_prefix, repodata_updated_at
+- `ChannelStorageWipe` — channel_name, storage_prefix of a deleted channel whose objects are not all removed yet
 - `Package` — channel_id, name, description
 - `PackageVersion` — package_id, version, build, build_number, subdir, filename, sha256, md5, size, depends (json), constrains (json), timestamp, plus the `info/about.json` fields (doc_url, home, dev_url, summary, description) and the `about_fetched_at` stamp
+
+A channel owns every object under its `storage_prefix`, so a new prefix is
+refused (409) when it equals, contains or lies inside that of another channel.
+Deleting a channel removes its objects in the background and records that in
+the same transaction. Until the wipe has finished the prefix, and so usually
+the channel name, cannot be used again; one that failed or was interrupted is
+retried at startup and every `cleanup.interval_seconds`. Overlaps that already
+exist in a database are logged at startup (`channel.storage_prefix_overlap`)
+and left as they are; deleting such a channel spares everything under the
+prefix of a channel that still exists.
 
 Since implemented (beyond this initial cut): per-channel member ACLs,
 mirror/import-from-upstream channels, upload quotas, and an audit log —
@@ -181,6 +192,7 @@ src/conda_server/
   auth.py           authlib OIDC + bearer tokens
   cli.py            Typer CLI (serve / reindex / backfill-about / channel)
   backfill.py       shared info/about.json backfill pass (CLI, admin job, sweep)
+  channel_storage.py  storage prefix rules, wiping deleted channels
   cleanup.py        periodic in-pod maintenance sweeps
   package_about.py  info/about.json extraction from .conda / .tar.bz2
   logging.py        structlog setup

@@ -79,6 +79,21 @@ class Channel(Base):
     )
 
 
+class ChannelStorageWipe(Base):
+    """The objects of a deleted channel, not all removed yet.
+
+    Written in the transaction that deletes the channel. While the row
+    exists its prefix is reserved; see ``conda_server.channel_storage``.
+    """
+
+    __tablename__ = "channel_storage_wipes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    channel_name: Mapped[str] = mapped_column(String(128))
+    storage_prefix: Mapped[str] = mapped_column(String(512))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ChannelMember(Base):
     """Per-channel ACL grant.
 

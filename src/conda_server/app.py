@@ -26,6 +26,7 @@ from conda_server.api import (
 )
 from conda_server.api import issue_reporting as issue_reporting_api
 from conda_server.cache_control import CacheControlMiddleware
+from conda_server.channel_storage import warn_about_overlapping_prefixes
 from conda_server.cleanup import cleanup_loop
 from conda_server.config import get_settings
 from conda_server.db import dispose_engine
@@ -38,6 +39,7 @@ from conda_server.metrics import metrics_endpoint
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     await _fail_orphaned_jobs()
+    await warn_about_overlapping_prefixes()
     cleanup_task = asyncio.create_task(cleanup_loop())
     report_task = asyncio.create_task(reporter.run())
     try:
