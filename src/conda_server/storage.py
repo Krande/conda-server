@@ -7,6 +7,7 @@ so tests can substitute in-memory or fake implementations.
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -17,6 +18,9 @@ import obstore
 from obstore.store import AzureStore, GCSStore, LocalStore, ObjectStore, S3Store
 
 from conda_server.config import StorageSettings, resolve_path
+from conda_server.logging import get_logger
+
+log = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -41,11 +45,20 @@ class Storage(ABC):
         *,
         content_type: str | None = None,
         content_disposition: str | None = None,
+        expected_size: int | None = None,
     ) -> int:
         """Stream chunks straight into storage; returns total bytes written.
 
         Prefer this over ``put`` when the upload is large (client uploads,
         mirror fetches) so the full payload never needs to fit in memory.
+
+        The object appears at ``key`` only once it is complete. If
+        ``chunks`` raises, a write fails or the task is cancelled, the key
+        keeps what it held before: nothing, or the earlier object. (A
+        cancellation after the last chunk may come too late to stop the
+        complete object from appearing; a partial one never does.)
+        ``expected_size``, when set, makes any other total a failure of the
+        same kind, raised as ``ValueError``.
 
         ``content_type`` and ``content_disposition``, when set, are stored
         on the object so subsequent GETs (including presigned redirects)
@@ -160,6 +173,7 @@ class ObstoreStorage(Storage):
         *,
         content_type: str | None = None,
         content_disposition: str | None = None,
+        expected_size: int | None = None,
     ) -> int:
         # LocalStore doesn't implement put_opts with attributes (the error
         # doesn't surface until .close()); skip them there. The repodata
@@ -180,8 +194,21 @@ class ObstoreStorage(Storage):
             async for chunk in chunks:
                 await writer.write(chunk)
                 total += len(chunk)
-        finally:
-            await writer.close()
+            if expected_size is not None and total != expected_size:
+                raise ValueError(f"storage accepted {total} of {expected_size} bytes")
+        except (Exception, asyncio.CancelledError) as exc:
+            # close() is what publishes the object, however little of it was
+            # written, so it must not run here. Leaving the writer's context
+            # with an error is obstore's abort: it removes LocalStore's
+            # staging file and the parts of an S3 multipart upload.
+            try:
+                await writer.__aexit__(type(exc), exc, exc.__traceback__)
+            except Exception as abort_exc:
+                # Nothing was published either way; what broke the write off
+                # is the error the caller has to see.
+                log.warning("storage.abort_failed", key=key, error=str(abort_exc))
+            raise
+        await writer.close()
         return total
 
     async def get(self, key: str) -> bytes:

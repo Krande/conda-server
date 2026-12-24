@@ -26,6 +26,7 @@ from conda_server.api import (
 )
 from conda_server.api import issue_reporting as issue_reporting_api
 from conda_server.auth import check_session_secret
+from conda_server.cache_control import CacheControlMiddleware
 from conda_server.channel_storage import warn_about_overlapping_prefixes
 from conda_server.cleanup import cleanup_loop
 from conda_server.config import get_settings
@@ -100,6 +101,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    app.add_middleware(CacheControlMiddleware)
     app.add_middleware(
         SessionMiddleware,
         secret_key=settings.auth.session_secret,
