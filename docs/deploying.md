@@ -271,6 +271,10 @@ custom CMDs need to preserve it, otherwise OIDC's `redirect_uri` check
 will fail ("redirect_uri_mismatch") because the server thinks it's
 serving plain HTTP.
 
+A caching proxy or CDN in front of the server must honour
+`Cache-Control`: files of private channels and all `/api` answers are
+sent as `private` and must not be stored there.
+
 If the ingress host resolves to an address that isn't reachable from
 inside the cluster (e.g. `authentik.example.com` points at the ingress
 controller's external IP via a split-horizon or private DNS setup), add
