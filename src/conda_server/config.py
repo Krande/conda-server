@@ -98,6 +98,18 @@ class CleanupSettings(BaseSettings):
     about_backfill_per_sweep: int = 0
 
 
+class MirrorSettings(BaseModel):
+    """Limits on what mirror channels fetch from their upstream.
+
+    A plain model for the same reason as ``UpstreamSettings``.
+    """
+
+    # Cap on one fetched file, repodata and packages alike, in bytes as
+    # stored. The largest packages of the big public channels are just under
+    # 3 GiB, and the largest repodata.json is about 0.5 GB (December 2026).
+    max_file_bytes: int = Field(default=5 * 1024 * 1024 * 1024, gt=0)  # 5 GiB
+
+
 _HOST_NAME = re.compile(r"(?!-)[a-z0-9_-]+(\.[a-z0-9_-]+)*")
 _NUMERIC_LABEL = re.compile(r"\d+|0x[0-9a-f]*")
 
@@ -169,6 +181,7 @@ class Settings(BaseSettings):
     upload: UploadSettings = Field(default_factory=UploadSettings)
     cleanup: CleanupSettings = Field(default_factory=CleanupSettings)
     upstream: UpstreamSettings = Field(default_factory=UpstreamSettings)
+    mirror: MirrorSettings = Field(default_factory=MirrorSettings)
 
     @classmethod
     def settings_customise_sources(

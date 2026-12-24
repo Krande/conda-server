@@ -69,6 +69,7 @@ All settings accept nested env vars with the `CONDA_SERVER_` prefix and
 | `CONDA_SERVER_UPLOAD__MAX_FILE_BYTES` | `1 GiB` | Per-file cap on admin uploads. |
 | `CONDA_SERVER_UPLOAD__MAX_TOTAL_BYTES` | `4 GiB` | Per-request cap across all files. |
 | `CONDA_SERVER_UPSTREAM__ALLOWED_INTERNAL` | `[]` | JSON list of internal hosts and networks users may browse and import from. See [Upstream addresses](#upstream-addresses). |
+| `CONDA_SERVER_MIRROR__MAX_FILE_BYTES` | `5 GiB` | Cap on one file a mirror channel fetches, repodata or package, uncompressed if the upstream compresses the transfer. A larger one is refused with 502; repodata already cached is served on, however old. |
 | `CONDA_SERVER_LOGGING__FORMAT` | `json` | `json` or `console`. |
 | `ISSUE_REPORT_TOKEN` | _unset_ | Token for [issue reporting](#issue-reporting). Not prefixed, never stored in the database. |
 | `ISSUE_REPORT_TOKEN_FILE` | _unset_ | Path to a file holding that token instead (a mounted secret). |

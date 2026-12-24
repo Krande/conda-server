@@ -8,14 +8,22 @@ forever (content-addressed by filename). Repodata artifacts are cached for
 HTTP fetches use a module-level ``httpx.AsyncClient`` so connection pooling
 is shared across requests. The client is overridable via ``set_http_client``
 for tests.
+
+Concurrent requests for the same missing or expired object share one fetch
+(see ``_share_fetch``). That holds within a process: several processes may
+each fetch the object once.
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
+from collections.abc import AsyncIterator, Callable, Coroutine
+from dataclasses import dataclass
 
 import httpx
 
+from conda_server.config import get_settings
 from conda_server.issue_report import report_exception
 from conda_server.logging import get_logger
 from conda_server.metrics import (
@@ -24,7 +32,7 @@ from conda_server.metrics import (
     MIRROR_UPSTREAM_FETCHES,
 )
 from conda_server.models import Channel
-from conda_server.storage import ObstoreStorage, Storage
+from conda_server.storage import ObjectMeta, ObstoreStorage, Storage
 
 
 def _package_kind(filename: str) -> str:
@@ -41,7 +49,30 @@ def _package_kind(filename: str) -> str:
 # syscall overhead on the write side.
 _STREAM_CHUNK = 1 * 1024 * 1024
 
+# Seconds a stopping server gives cancelled fetches to abort their write.
+_SHUTDOWN_GRACE = 5.0
+
 log = get_logger(__name__)
+
+
+class UpstreamTooLarge(Exception):
+    """The upstream's file exceeds ``mirror.max_file_bytes``. Answered with 502."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(
+            f"the upstream's file is larger than the {limit} bytes this server mirrors at most"
+        )
+
+
+@dataclass
+class _Fetch:
+    task: asyncio.Task[bool]
+    waiters: int = 0
+
+
+# Fetches in progress by (channel id, storage key, upstream URL).
+_FetchId = tuple[int, str, str]
+_fetches: dict[_FetchId, _Fetch] = {}
 
 _client: httpx.AsyncClient | None = None
 
@@ -64,10 +95,56 @@ def set_http_client(client: httpx.AsyncClient | None) -> None:
 
 
 async def shutdown() -> None:
+    """Stop the fetches still in progress and close the client."""
     global _client
+    tasks = [fetch.task for fetch in _fetches.values()]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.wait(tasks, timeout=_SHUTDOWN_GRACE)
     if _client is not None:
         await _client.aclose()
         _client = None
+
+
+async def _share_fetch(
+    fetch_id: _FetchId, start: Callable[[], Coroutine[None, None, bool]]
+) -> bool:
+    """Wait for the fetch in progress under ``fetch_id``, starting it if there is none.
+
+    The fetch is a task of its own, so it outlives the request that started
+    it. All waiters get its result or its exception.
+
+    It is cancelled once every waiter has been. The server doesn't cancel a
+    request whose client disconnects, so that fetch still completes and
+    fills the cache for the client's next try; a request is cancelled when
+    the server stops, and then nobody is left to fetch for.
+    """
+    fetch = _fetches.get(fetch_id)
+    # Without waiters it has been cancelled; done, it is about to be removed.
+    if fetch is None or not fetch.waiters or fetch.task.done():
+        fetch = _Fetch(asyncio.create_task(start()))
+        _fetches[fetch_id] = fetch
+
+        def _ended(task: asyncio.Task[bool]) -> None:
+            current = _fetches.get(fetch_id)
+            if current is not None and current.task is task:
+                del _fetches[fetch_id]
+            if not task.cancelled():
+                task.exception()  # seen, even if no waiter is left to raise it
+
+        fetch.task.add_done_callback(_ended)
+
+    fetch.waiters += 1
+    try:
+        await asyncio.wait({fetch.task})
+    finally:
+        fetch.waiters -= 1
+        if not fetch.waiters and not fetch.task.done():
+            fetch.task.cancel()
+            # Until the write is aborted.
+            await asyncio.wait({fetch.task})
+    return fetch.task.result()
 
 
 def _mirror_key(channel: Channel, subdir: str, filename: str) -> str:
@@ -126,10 +203,13 @@ async def _stream_upstream_to_storage(
     """Pipe an upstream response straight into object storage.
 
     Returns the number of bytes written, or None on 4xx/5xx or transport error.
+    Raises :class:`UpstreamTooLarge` past ``mirror.max_file_bytes``, before
+    the transfer if the upstream announces the size.
     Memory usage is bounded to ``_STREAM_CHUNK`` bytes per in-flight request;
     conda-forge's ~150 MB repodata no longer needs to fit in the pod all at once.
     """
     client = _get_client()
+    limit = get_settings().mirror.max_file_bytes
     content_type, content_disposition = _upstream_headers_for(filename)
     try:
         async with client.stream("GET", url) as response:
@@ -139,8 +219,22 @@ async def _stream_upstream_to_storage(
                 log.warning("mirror.fetch_status", url=url, status=response.status_code)
                 return None
 
-            async def _chunks():
+            # Of a compressed transfer the header gives the compressed size,
+            # while the decoded bytes are what is stored.
+            announced = response.headers.get("content-length", "")
+            if (
+                "content-encoding" not in response.headers
+                and announced.isdecimal()
+                and int(announced) > limit
+            ):
+                raise UpstreamTooLarge(limit)
+
+            async def _chunks() -> AsyncIterator[bytes]:
+                received = 0
                 async for chunk in response.aiter_bytes(_STREAM_CHUNK):
+                    received += len(chunk)
+                    if received > limit:
+                        raise UpstreamTooLarge(limit)
                     yield chunk
 
             # put_stream keeps peak memory at _STREAM_CHUNK regardless of
@@ -155,12 +249,13 @@ async def _stream_upstream_to_storage(
                 )
             # Test fakes / in-memory Storage: buffered path.
             buffer = bytearray()
-            total = 0
-            async for chunk in response.aiter_bytes(_STREAM_CHUNK):
+            async for chunk in _chunks():
                 buffer.extend(chunk)
-                total += len(chunk)
             await storage.put(key, bytes(buffer))
-            return total
+            return len(buffer)
+    except UpstreamTooLarge:
+        log.warning("mirror.fetch_too_large", url=url, limit=limit)
+        raise
     except httpx.HTTPError as exc:
         # The upstream's trouble, not ours: logged, not reported.
         log.warning("mirror.fetch_error", url=url, error=str(exc))
@@ -183,15 +278,39 @@ async def fetch_package(storage: Storage, channel: Channel, subdir: str, filenam
     if url is None:
         return False
     key = _mirror_key(channel, subdir, filename)
+    # The fetch may outlive the caller's database session: only plain values.
+    channel_name = channel.name
+    return await _share_fetch(
+        (channel.id, key, url),
+        lambda: _download_package(storage, channel_name, url, key, filename),
+    )
+
+
+async def _download_package(
+    storage: Storage, channel_name: str, url: str, key: str, filename: str
+) -> bool:
+    # A fetch may have ended between the caller's look at the cache and now.
+    if await storage.head(key) is not None:
+        return True
     kind = _package_kind(filename)
-    written = await _stream_upstream_to_storage(url, storage, key, filename)
+    try:
+        written = await _stream_upstream_to_storage(url, storage, key, filename)
+    except UpstreamTooLarge:
+        MIRROR_UPSTREAM_FETCHES.labels(channel=channel_name, kind=kind, result="failure").inc()
+        raise
     if written is None:
-        MIRROR_UPSTREAM_FETCHES.labels(channel=channel.name, kind=kind, result="failure").inc()
+        MIRROR_UPSTREAM_FETCHES.labels(channel=channel_name, kind=kind, result="failure").inc()
         return False
-    MIRROR_UPSTREAM_FETCHES.labels(channel=channel.name, kind=kind, result="success").inc()
-    MIRROR_UPSTREAM_BYTES.labels(channel=channel.name, kind=kind).inc(written)
-    log.info("mirror.package_cached", channel=channel.name, key=key, size=written)
+    MIRROR_UPSTREAM_FETCHES.labels(channel=channel_name, kind=kind, result="success").inc()
+    MIRROR_UPSTREAM_BYTES.labels(channel=channel_name, kind=kind).inc(written)
+    log.info("mirror.package_cached", channel=channel_name, key=key, size=written)
     return True
+
+
+def _is_fresh(meta: ObjectMeta | None, cache_seconds: int) -> bool:
+    if meta is None or meta.last_modified is None:
+        return False
+    return time.time() - meta.last_modified < max(cache_seconds, 0)
 
 
 async def fetch_repodata(storage: Storage, channel: Channel, subdir: str, filename: str) -> bool:
@@ -200,7 +319,8 @@ async def fetch_repodata(storage: Storage, channel: Channel, subdir: str, filena
     Returns True when a usable cached object is available after the call
     (either already within TTL, just refreshed, or a stale fallback worth
     serving). Returns False only when upstream gave us nothing AND there's
-    no cached copy.
+    no cached copy; raises :class:`UpstreamTooLarge` if there is none
+    because upstream's is over the limit.
 
     Cache freshness is keyed on the object's ``last_modified`` timestamp.
     When the cached file is older than ``channel.mirror_cache_seconds``, we
@@ -211,28 +331,47 @@ async def fetch_repodata(storage: Storage, channel: Channel, subdir: str, filena
     if url is None:
         return False
     key = _mirror_key(channel, subdir, filename)
+    channel_name, cache_seconds = channel.name, channel.mirror_cache_seconds
 
+    if _is_fresh(await storage.head(key), cache_seconds):
+        MIRROR_CACHE_HITS.labels(channel=channel_name, kind="repodata").inc()
+        return True
+    return await _share_fetch(
+        (channel.id, key, url),
+        lambda: _refresh_repodata(storage, channel_name, url, key, filename, cache_seconds),
+    )
+
+
+async def _refresh_repodata(
+    storage: Storage, channel_name: str, url: str, key: str, filename: str, cache_seconds: int
+) -> bool:
+    # A fetch may have ended between the caller's look at the cache and now.
     meta = await storage.head(key)
-    if meta is not None and meta.last_modified is not None:
-        age = time.time() - meta.last_modified
-        if age < max(channel.mirror_cache_seconds, 0):
-            MIRROR_CACHE_HITS.labels(channel=channel.name, kind="repodata").inc()
-            return True
+    if _is_fresh(meta, cache_seconds):
+        return True
 
-    written = await _stream_upstream_to_storage(url, storage, key, filename)
+    try:
+        written = await _stream_upstream_to_storage(url, storage, key, filename)
+    except UpstreamTooLarge:
+        if meta is None:
+            MIRROR_UPSTREAM_FETCHES.labels(
+                channel=channel_name, kind="repodata", result="failure"
+            ).inc()
+            raise
+        written = None
     if written is None:
         if meta is not None:
             MIRROR_UPSTREAM_FETCHES.labels(
-                channel=channel.name, kind="repodata", result="stale_fallback"
+                channel=channel_name, kind="repodata", result="stale_fallback"
             ).inc()
-            log.info("mirror.repodata_stale_fallback", channel=channel.name, key=key)
+            log.info("mirror.repodata_stale_fallback", channel=channel_name, key=key)
             return True
         MIRROR_UPSTREAM_FETCHES.labels(
-            channel=channel.name, kind="repodata", result="failure"
+            channel=channel_name, kind="repodata", result="failure"
         ).inc()
         return False
 
-    MIRROR_UPSTREAM_FETCHES.labels(channel=channel.name, kind="repodata", result="success").inc()
-    MIRROR_UPSTREAM_BYTES.labels(channel=channel.name, kind="repodata").inc(written)
-    log.info("mirror.repodata_refreshed", channel=channel.name, key=key, size=written)
+    MIRROR_UPSTREAM_FETCHES.labels(channel=channel_name, kind="repodata", result="success").inc()
+    MIRROR_UPSTREAM_BYTES.labels(channel=channel_name, kind="repodata").inc(written)
+    log.info("mirror.repodata_refreshed", channel=channel_name, key=key, size=written)
     return True
