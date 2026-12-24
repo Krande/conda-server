@@ -48,12 +48,18 @@ def _shard_for(name: str, versions: list[dict]) -> bytes:
     return _msgpack_zst({b"packages.conda": packages_conda})
 
 
-def _shards_index(per_name: dict[str, bytes]) -> tuple[bytes, dict[str, bytes]]:
+def _shards_index(
+    per_name: dict[str, bytes], shards_base_url: object = ""
+) -> tuple[bytes, dict[str, bytes]]:
     """Build a shards index mapping name → sha256(shard_bytes).
 
     Returns (encoded_index, sha_hex_to_shard_bytes) so the test transport
-    can serve each shard from `shards_dir/<sha>.msgpack.zst`.
+    can serve each shard from `shards_dir/<sha>.msgpack.zst`. A
+    ``shards_base_url`` of None leaves the field out.
     """
+    info: dict[str, object] = {"subdir": "linux-64", "base_url": ""}
+    if shards_base_url is not None:
+        info["shards_base_url"] = shards_base_url
     name_to_hash: dict[bytes, bytes] = {}
     sha_hex_to_shard: dict[str, bytes] = {}
     for name, shard_bytes in per_name.items():
@@ -62,8 +68,7 @@ def _shards_index(per_name: dict[str, bytes]) -> tuple[bytes, dict[str, bytes]]:
         sha_hex_to_shard[sha.hex()] = shard_bytes
     encoded = _msgpack_zst(
         {
-            b"info": {b"subdir": b"linux-64"},
-            b"shards_base_url": b"",
+            b"info": info,
             b"repodata_version": 2,
             b"shards": name_to_hash,
         }
@@ -78,9 +83,11 @@ class _Upstream:
         self.shards_index: dict[str, bytes] = {}  # path -> bytes
         self.objects: dict[str, bytes] = {}  # path -> bytes
         self.requests: list[str] = []
+        self.sent: list[httpx.Request] = []
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request.url.path)
+        self.sent.append(request)
         body = self.shards_index.get(request.url.path) or self.objects.get(request.url.path)
         if body is None:
             return httpx.Response(404)
@@ -256,6 +263,213 @@ async def test_versions_marks_in_target_channel(app, client, stub_upstream):
     by_filename = {v["filename"]: v for v in body["versions"]}
     assert by_filename["hdf5-2.1.0-h0_0.conda"]["in_target_channel"] is True
     assert by_filename["hdf5-1.14.0-h0_0.conda"]["in_target_channel"] is False
+
+
+@pytest.mark.asyncio
+async def test_versions_reads_frames_without_a_content_size(app, client, stub_upstream):
+    """zstd frames written as a stream don't say how long their content is."""
+
+    def streamed(blob: bytes) -> bytes:
+        compressor = zstandard.ZstdCompressor().compressobj()
+        return compressor.compress(zstandard.decompress(blob)) + compressor.flush()
+
+    _seed_upstream_with_one(stub_upstream, "hdf5")
+    for served in (stub_upstream.shards_index, stub_upstream.objects):
+        for path, blob in served.items():
+            served[path] = streamed(blob)
+            assert zstandard.frame_content_size(served[path]) == -1
+    user = await _seed_user()
+    client.cookies.set("session", make_session_cookie(user.subject))
+    resp = await client.get(
+        "/api/upstream/versions?url=https://up.example&subdir=linux-64&name=hdf5"
+    )
+    assert resp.status_code == 200, resp.text
+    assert [v["version"] for v in resp.json()["versions"]] == ["2.1.0", "1.14.0"]
+
+
+# -------- where the shards are -------------------------------------------
+
+
+def _seed_demo(
+    stub: _Upstream,
+    versions: list[dict] | None = None,
+    base: object = "",
+    folder: str = "/linux-64/",
+) -> str:
+    """Serve package "demo", its shard in ``folder``. Returns the shard's file name."""
+    if versions is None:
+        versions = [{"version": "1.0", "build": "0", "subdir": "linux-64"}]
+    index, shards = _shards_index({"demo": _shard_for("demo", versions)}, base)
+    stub.shards_index["/linux-64/repodata_shards.msgpack.zst"] = index
+    ((digest, shard),) = shards.items()
+    stub.objects[f"{folder}{digest}.msgpack.zst"] = shard
+    return f"{digest}.msgpack.zst"
+
+
+async def _demo_versions(client, url: str = "https://up.example") -> httpx.Response:
+    user = await _seed_user()
+    client.cookies.set("session", make_session_cookie(user.subject))
+    return await client.get(
+        "/api/upstream/versions", params={"url": url, "subdir": "linux-64", "name": "demo"}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base", "folder"),
+    [
+        (None, "https://up.example/linux-64/"),
+        ("", "https://up.example/linux-64/"),
+        ("./", "https://up.example/linux-64/"),
+        ("shards/", "https://up.example/linux-64/shards/"),
+        ("shards", "https://up.example/linux-64/shards/"),
+        ("./shards/", "https://up.example/linux-64/shards/"),
+        ("../shards/", "https://up.example/shards/"),
+        ("/shards/", "https://up.example/shards/"),
+        ("https://files.example/a/b/", "https://files.example/a/b/"),
+        ("https://files.example/a/b", "https://files.example/a/b/"),
+        ("https://files.example", "https://files.example/"),
+        ("//files.example/a/", "https://files.example/a/"),
+    ],
+)
+async def test_versions_fetches_shard_from_shards_base_url(
+    app, client, stub_upstream, base, folder
+):
+    shard = _seed_demo(stub_upstream, base=base, folder=httpx.URL(folder).path)
+    resp = await _demo_versions(client)
+    assert resp.status_code == 200, resp.text
+    assert str(stub_upstream.sent[-1].url) == f"{folder}{shard}"
+    assert [v["version"] for v in resp.json()["versions"]] == ["1.0"]
+
+
+@pytest.mark.asyncio
+async def test_cached_index_keeps_its_shards_base_url(app, client, stub_upstream):
+    shard = _seed_demo(stub_upstream, base="shards/", folder="/linux-64/shards/")
+    first = await _demo_versions(client)
+    second = await client.get(first.request.url)
+    assert [v["version"] for v in second.json()["versions"]] == ["1.0"]
+    assert stub_upstream.requests == [
+        "/linux-64/repodata_shards.msgpack.zst",
+        f"/linux-64/shards/{shard}",
+        f"/linux-64/shards/{shard}",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "base",
+    ["file:///srv/", "ftp://files.example/", "http://[bad/", "http://h:x/", b"\xff", 7],
+)
+async def test_unusable_shards_base_url_is_refused(app, client, stub_upstream, base):
+    _seed_demo(stub_upstream, base=base)
+    resp = await _demo_versions(client)
+    assert resp.status_code == 502, resp.text
+    assert "shards_base_url" in resp.json()["detail"]
+    assert stub_upstream.requests == ["/linux-64/repodata_shards.msgpack.zst"]
+
+    # Names come from the index alone.
+    found = await client.get("/api/upstream/search?url=https://up.example&subdir=linux-64&name=dem")
+    assert [p["name"] for p in found.json()["packages"]] == ["demo"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("userinfo", ["", "other:pw@"])
+async def test_shards_on_another_host_get_no_credentials(app, client, stub_upstream, userinfo):
+    _seed_demo(stub_upstream, base=f"https://{userinfo}files.example/s/", folder="/s/")
+    respond = stub_upstream.respond
+
+    def respond_with_cookie(request: httpx.Request) -> httpx.Response:
+        resp = respond(request)
+        resp.headers["set-cookie"] = "seen=1; Path=/"
+        return resp
+
+    mock = httpx.AsyncClient(transport=httpx.MockTransport(respond_with_cookie))
+    upstream_client.set_upstream_client(mock)
+    resp = await _demo_versions(client, "https://someone:pw@up.example")
+    assert resp.status_code == 200, resp.text
+    index_request, shard_request = stub_upstream.sent
+    assert "authorization" in index_request.headers
+    assert shard_request.url.host == "files.example"
+    assert "authorization" not in shard_request.headers
+    assert "cookie" not in shard_request.headers
+
+
+@pytest.mark.asyncio
+async def test_versions_is_empty_when_the_listed_shard_is_missing(app, client, stub_upstream):
+    _seed_demo(stub_upstream, base="shards/", folder="/elsewhere/")
+    resp = await _demo_versions(client)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["versions"] == []
+    assert resp.json()["truncated"] is False
+
+
+# -------- order of versions ----------------------------------------------
+
+
+def _build(version: str, build: str = "0", number: int = 0, subdir: str = "linux-64") -> dict:
+    return {"version": version, "build": build, "build_number": number, "subdir": subdir}
+
+
+@pytest.mark.asyncio
+async def test_versions_are_in_conda_order_newest_first(app, client, stub_upstream):
+    _seed_demo(
+        stub_upstream,
+        [_build(v) for v in ("9.0", "10.0", "10.0rc1", "1!0.1", "10.0.post1", "2.0")],
+    )
+    resp = await _demo_versions(client)
+    got = [v["version"] for v in resp.json()["versions"]]
+    assert got == ["1!0.1", "10.0.post1", "10.0", "10.0rc1", "9.0", "2.0"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", [1, -1])
+async def test_equal_versions_have_a_stable_order(app, client, stub_upstream, step):
+    expected = [
+        _build("2.31", "a_2", 2),
+        _build("2.31.0", "a_1", 1, "linux-64"),
+        _build("2.31", "b_1", 1, "linux-64"),
+        _build("2.31.0", "a_1x", 1, "noarch"),
+        _build("2.31", "a_0", 0),
+    ]
+    _seed_demo(stub_upstream, expected[::step])
+    resp = await _demo_versions(client)
+    got = [{k: v[k] for k in expected[0]} for v in resp.json()["versions"]]
+    assert got == expected
+
+
+@pytest.mark.asyncio
+async def test_truncation_keeps_the_newest_versions(app, client, stub_upstream):
+    _seed_demo(stub_upstream, [_build(f"{n}.0") for n in range(1, 251)])
+    resp = await _demo_versions(client)
+    body = resp.json()
+    assert body["truncated"] is True
+    assert [v["version"] for v in body["versions"]] == [f"{n}.0" for n in range(250, 50, -1)]
+
+
+@pytest.mark.asyncio
+async def test_invalid_versions_come_last(app, client, stub_upstream):
+    _seed_demo(stub_upstream, [_build(v) for v in ("not a version", "1.0", "", "é!", "10.0")])
+    resp = await _demo_versions(client)
+    assert resp.status_code == 200, resp.text
+    got = [v["version"] for v in resp.json()["versions"]]
+    assert got == ["10.0", "1.0", "é!", "not a version", ""]
+
+
+# -------- scheme of the upstream URL --------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["search", "versions"])
+@pytest.mark.parametrize("url", ["file:///srv/channel", "ftp://up.example", "up.example", ""])
+async def test_upstream_url_must_be_http(app, client, stub_upstream, route, url):
+    user = await _seed_user()
+    client.cookies.set("session", make_session_cookie(user.subject))
+    resp = await client.get(
+        f"/api/upstream/{route}", params={"url": url, "subdir": "linux-64", "name": "demo"}
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json() == {"detail": "upstream url must be http(s)://"}
+    assert stub_upstream.requests == []
 
 
 # -------- visibility of private channels ---------------------------------
