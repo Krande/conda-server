@@ -40,6 +40,7 @@ from conda_server.db import get_sessionmaker
 from conda_server.issue_report import report_exception
 from conda_server.logging import get_logger
 from conda_server.models import Channel, ImportJob
+from conda_server.publish import channel_is_gone
 from conda_server.storage import get_storage
 
 log = get_logger(__name__)
@@ -107,6 +108,8 @@ async def trickle_about_backfill(*, per_channel: int) -> int:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if await channel_is_gone(channel.name):
+                continue
             report_exception(exc, kind="job", where="about backfill sweep")
             log.exception("cleanup.about_backfill_failed", channel=channel.name)
 
