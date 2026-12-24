@@ -821,6 +821,9 @@ async def test_background_reindex_failure_is_reported(app, forge, clock, monkeyp
 
     monkeypatch.setattr(channels_api, "run_reindex_by_name", broken)
     await _configure()
+    async with get_sessionmaker()() as session:
+        session.add(Channel(name="whatever", storage_prefix="whatever"))
+        await session.commit()
     await channels_api._reindex_background("whatever")  # must not raise
     await reporter.drain()
     assert len(forge.issues) == 1
