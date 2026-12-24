@@ -19,8 +19,11 @@ url = "./data"            # for s3: "s3://bucket/prefix"; for azure: "az://conta
 presign_ttl_seconds = 900
 
 [auth]
-# Generate with: openssl rand -hex 32
+# Signs the session cookies. Generate with: openssl rand -hex 32
+# The server refuses to start with this default, or with fewer than 32 characters.
 session_secret = "change-me-in-production"
+# Set to false only for local development over plain http. The server then
+# starts with a weak secret too, and logs a warning.
 session_https_only = true
 initial_admins = []       # list of emails granted admin on first login (case-insensitive)
 
