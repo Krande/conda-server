@@ -17,7 +17,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from conda_server import storage as storage_module
 from conda_server.config import StorageSettings, get_settings
@@ -79,20 +78,16 @@ async def file_database(app, tmp_path):
     for cannot happen. A file gives each session its own connection, as
     a deployment has.
     """
-    from conda_server import db as db_module
-    from conda_server.db import Base
+    from conda_server.db import Base, configure_engine, dispose_engine
 
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'db.sqlite'}")
+    await dispose_engine()
+    engine = configure_engine(f"sqlite+aiosqlite:///{tmp_path / 'db.sqlite'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    previous = db_module._engine, db_module._sessionmaker
-    db_module._engine = engine
-    db_module._sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
     try:
         yield
     finally:
-        db_module._engine, db_module._sessionmaker = previous
-        await engine.dispose()
+        await dispose_engine()
 
 
 @pytest.fixture
