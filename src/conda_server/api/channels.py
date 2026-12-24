@@ -1350,6 +1350,7 @@ async def _import_one_package(
             _chunks(),
             content_type=content_type,
             content_disposition=f'attachment; filename="{filename}"',
+            expected_size=spooled,
         )
 
         # Create rows inline so imported_from lands. The background

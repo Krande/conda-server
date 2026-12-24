@@ -237,14 +237,12 @@ async def store_one_package(
             _chunks(),
             content_type=content_type,
             content_disposition=f'attachment; filename="{filename}"',
-        )
-        if written != spooled:
             # The record about to be published carries the hash of the
-            # bytes we spooled; a different length in storage means it
-            # describes an object that isn't there. Refuse rather than
-            # index it — an unlisted archive is recoverable, an index
-            # entry no client can verify is what breaks every install.
-            raise ValueError(f"storage accepted {written} of {spooled} bytes")
+            # bytes we spooled; a different length in storage would mean it
+            # describes an object that isn't there. Refused before the
+            # object is published, so an archive already at the key stays.
+            expected_size=spooled,
+        )
 
         UPLOADS_TOTAL.labels(channel=channel.name, subdir=subdir).inc()
         UPLOAD_BYTES.labels(channel=channel.name).inc(written)
