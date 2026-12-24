@@ -212,10 +212,12 @@ and returns on every subsequent GET. No action needed from the operator
 
 ### 4. Aborting incomplete multipart uploads
 
-`obstore` writes objects via S3 multipart uploads. If an import is
-killed mid-PUT (pod OOM, network drop, container restart), the parts
-that were already uploaded stay in the bucket counting against your
-storage quota — they aren't visible as objects but they're billed.
+`obstore` writes larger objects via S3 multipart uploads. The app aborts
+the upload when a write breaks off, but it can't when it is killed mid-PUT
+(pod OOM, node loss), the bucket is unreachable, or the write is cancelled
+while the upload is being completed. The parts that were already uploaded
+then stay in the bucket counting against your storage quota — they aren't
+visible as objects but they're billed.
 
 Configure the bucket to abort stale multiparts itself rather than
 relying on an app-level cron. Garage 1.0+ and AWS S3 both support
@@ -239,8 +241,8 @@ aws --endpoint-url https://your-s3-endpoint s3api \
 ```
 
 One day is well past any legitimate import duration. The app does **not**
-attempt to abort multiparts itself — there's no obstore API for it and
-the bucket-level rule is a one-time config that survives pod restarts.
+look for multiparts left by an earlier process — the bucket-level rule is
+a one-time config that survives pod restarts.
 
 ## rustls, system CA bundles, and SSL_CERT_FILE
 
