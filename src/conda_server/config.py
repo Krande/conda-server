@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -15,15 +15,29 @@ from pydantic_settings import (
 
 StorageBackend = Literal["local", "s3", "azure", "gcs"]
 
+# Public, so no secret at all: see check_session_secret in conda_server.auth.
+DEFAULT_SESSION_SECRET = "change-me-in-production"
 
-class DatabaseSettings(BaseSettings):
+
+class Section(BaseModel):
+    """A section of ``Settings``.
+
+    A plain model, not ``BaseSettings``: that would also fill the section from
+    unprefixed variables, such as ``URL`` or ``LEVEL``.
+    """
+
+    # A mistyped key is an error, not a setting that silently has no effect.
+    model_config = ConfigDict(extra="forbid")
+
+
+class DatabaseSettings(Section):
     url: str = "sqlite+aiosqlite:///./conda-server.db"
     echo: bool = False
     pool_size: int = 5
     max_overflow: int = 10
 
 
-class StorageSettings(BaseSettings):
+class StorageSettings(Section):
     backend: StorageBackend = "local"
     url: str = "./data"
     region: str | None = None
@@ -33,26 +47,27 @@ class StorageSettings(BaseSettings):
     presign_ttl_seconds: int = 900
 
 
-class OIDCSettings(BaseSettings):
+class OIDCSettings(Section):
     issuer: str | None = None
     client_id: str | None = None
     client_secret: str | None = None
     scopes: list[str] = Field(default_factory=lambda: ["openid", "email", "profile"])
 
 
-class AuthSettings(BaseSettings):
-    session_secret: str = "change-me-in-production"
+class AuthSettings(Section):
+    # repr=False: the settings may be printed, for example in a traceback.
+    session_secret: str = Field(default=DEFAULT_SESSION_SECRET, repr=False)
     session_https_only: bool = True
     oidc: OIDCSettings = Field(default_factory=OIDCSettings)
     initial_admins: list[str] = Field(default_factory=list)
 
 
-class LoggingSettings(BaseSettings):
+class LoggingSettings(Section):
     level: str = "INFO"
     format: Literal["json", "console"] = "json"
 
 
-class UploadSettings(BaseSettings):
+class UploadSettings(Section):
     """Size caps for the admin upload endpoint.
 
     Defaults target "a conda package with reasonable prebuilt binaries".
@@ -67,7 +82,7 @@ class UploadSettings(BaseSettings):
     max_total_bytes: int = 4 * 1024 * 1024 * 1024  # 4 GiB
 
 
-class CleanupSettings(BaseSettings):
+class CleanupSettings(Section):
     """Periodic in-process maintenance sweeps.
 
     Runs as a background asyncio task in the API pod (not a separate
