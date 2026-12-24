@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 os.environ.setdefault("CONDA_SERVER_DATABASE__URL", "sqlite+aiosqlite:///:memory:")
 os.environ.setdefault("CONDA_SERVER_STORAGE__BACKEND", "local")
 os.environ.setdefault("CONDA_SERVER_STORAGE__URL", "./data-test")
-os.environ.setdefault("CONDA_SERVER_AUTH__SESSION_SECRET", "test-secret")
+os.environ.setdefault("CONDA_SERVER_AUTH__SESSION_SECRET", "test-secret-not-for-production-use")
 os.environ.setdefault("CONDA_SERVER_AUTH__SESSION_HTTPS_ONLY", "false")
 
 

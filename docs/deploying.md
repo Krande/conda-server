@@ -60,8 +60,8 @@ All settings accept nested env vars with the `CONDA_SERVER_` prefix and
 | `CONDA_SERVER_STORAGE__ACCESS_KEY_ID` | _unset_ | Omit to use the instance profile / env-var credential chain. |
 | `CONDA_SERVER_STORAGE__SECRET_ACCESS_KEY` | _unset_ | |
 | `CONDA_SERVER_STORAGE__PRESIGN_TTL_SECONDS` | `900` | Lifetime of download redirects. |
-| `CONDA_SERVER_AUTH__SESSION_SECRET` | `change-me-in-production` | `openssl rand -hex 32`. |
-| `CONDA_SERVER_AUTH__SESSION_HTTPS_ONLY` | `true` | Set `false` only for plain-HTTP local dev. |
+| `CONDA_SERVER_AUTH__SESSION_SECRET` | `change-me-in-production` | **Required.** Generate with `openssl rand -hex 32`. The server refuses to start with the default, or with fewer than 32 characters. |
+| `CONDA_SERVER_AUTH__SESSION_HTTPS_ONLY` | `true` | Set `false` only for plain-HTTP local dev. A weak session secret is then only a warning. |
 | `CONDA_SERVER_AUTH__INITIAL_ADMINS` | `[]` | JSON list of emails promoted to `admin` on first login. |
 | `CONDA_SERVER_AUTH__OIDC__ISSUER` | _unset_ | The discovery URL's parent — trailing slash matters if your IdP publishes it that way (Authentik does). |
 | `CONDA_SERVER_AUTH__OIDC__CLIENT_ID` | _unset_ | |
@@ -459,6 +459,41 @@ A failure is dropped when the in-memory queue overflows, or when the
 database still can't store it after a few retries; the panel shows how
 many. On shutdown, failures still queued are stored (for a few seconds
 at most) and posted after the next start.
+
+## Before you upgrade
+
+The server refuses to start with a weak session secret; earlier releases
+started anyway. You are affected if `session_https_only` is `true` (the default) and the secret is
+unset, empty, the built-in default or shorter than 32 characters.
+
+**Check the length** without printing the secret; it must be 32 or more, and
+0 means unset or empty:
+
+```bash
+# In the server's environment:
+printf %s "$CONDA_SERVER_AUTH__SESSION_SECRET" | wc -m
+# In a Kubernetes Secret:
+kubectl get secret -n <namespace> <secret> -o jsonpath='{.data.session-secret}' | base64 -d | wc -m
+```
+
+**Set a new one** if needed, made with `openssl rand -hex 32`, in one of:
+
+- the variable `CONDA_SERVER_AUTH__SESSION_SECRET`
+- `session_secret` under `[auth]` in `conda-server.toml`
+- the Helm value `secrets.values.sessionSecret`, or the key `session-secret`
+  of the Secret named in `secrets.existingSecret`
+
+A new secret signs everyone out of the web UI once. API tokens and stored data
+are not affected. In [issue reports](#issue-reporting), the same name gets a
+different hash than before.
+
+**Rename unprefixed variables.** Settings are now read from `CONDA_SERVER_*`
+variables only. Before, a variable with just the field's name also worked:
+`ENDPOINT` is now `CONDA_SERVER_STORAGE__ENDPOINT`, `LEVEL` is
+`CONDA_SERVER_LOGGING__LEVEL`, and so on for every setting.
+
+**If a new pod refuses to start** in a Helm upgrade, the old pods keep serving,
+but the database migration has already run. Set the secret and upgrade again.
 
 ## Rolling updates
 

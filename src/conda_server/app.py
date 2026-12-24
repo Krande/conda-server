@@ -25,6 +25,7 @@ from conda_server.api import (
     upstream,
 )
 from conda_server.api import issue_reporting as issue_reporting_api
+from conda_server.auth import check_session_secret
 from conda_server.channel_storage import warn_about_overlapping_prefixes
 from conda_server.cleanup import cleanup_loop
 from conda_server.config import get_settings
@@ -90,6 +91,7 @@ async def _fail_orphaned_jobs() -> None:
 def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging(settings.logging)
+    check_session_secret(settings.auth)
 
     app = FastAPI(
         title="conda-server",
