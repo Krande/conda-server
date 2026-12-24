@@ -7,6 +7,7 @@ so tests can substitute in-memory or fake implementations.
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -17,6 +18,9 @@ import obstore
 from obstore.store import AzureStore, GCSStore, LocalStore, ObjectStore, S3Store
 
 from conda_server.config import StorageSettings, resolve_path
+from conda_server.logging import get_logger
+
+log = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -27,6 +31,29 @@ class ObjectMeta:
     etag: str | None = None
 
 
+class StagedObject(ABC):
+    """A complete object that is not visible at its key yet.
+
+    Exactly one of :meth:`publish` and :meth:`abort` has to follow. Until
+    then nothing shows it: not ``head``, not ``list``, not a read.
+    """
+
+    #: Bytes the object will have.
+    size: int
+
+    @abstractmethod
+    async def publish(self) -> None:
+        """Make the object appear at its key, replacing what is there.
+
+        If this raises or is cancelled, the object may or may not have
+        appeared, but never a part of it. It cannot be tried again.
+        """
+
+    @abstractmethod
+    async def abort(self) -> None:
+        """Discard the object. Does nothing after ``publish`` or ``abort``."""
+
+
 class Storage(ABC):
     """Abstract object storage."""
 
@@ -34,6 +61,22 @@ class Storage(ABC):
     async def put(self, key: str, data: bytes, content_type: str | None = None) -> None: ...
 
     @abstractmethod
+    async def stage_stream(
+        self,
+        key: str,
+        chunks: AsyncIterator[bytes],
+        *,
+        content_type: str | None = None,
+        content_disposition: str | None = None,
+        expected_size: int | None = None,
+    ) -> StagedObject:
+        """The first half of :meth:`put_stream`: take the bytes, show nothing.
+
+        For a caller that must not hold a lock during the transfer but
+        needs the object to appear under it. Arguments and failures are
+        those of ``put_stream``; a failure leaves nothing to abort.
+        """
+
     async def put_stream(
         self,
         key: str,
@@ -41,11 +84,20 @@ class Storage(ABC):
         *,
         content_type: str | None = None,
         content_disposition: str | None = None,
+        expected_size: int | None = None,
     ) -> int:
         """Stream chunks straight into storage; returns total bytes written.
 
         Prefer this over ``put`` when the upload is large (client uploads,
         mirror fetches) so the full payload never needs to fit in memory.
+
+        The object appears at ``key`` only once it is complete. If
+        ``chunks`` raises, a write fails or the task is cancelled, the key
+        keeps what it held before: nothing, or the earlier object. (A
+        cancellation after the last chunk may come too late to stop the
+        complete object from appearing; a partial one never does.)
+        ``expected_size``, when set, makes any other total a failure of the
+        same kind, raised as ``ValueError``.
 
         ``content_type`` and ``content_disposition``, when set, are stored
         on the object so subsequent GETs (including presigned redirects)
@@ -53,6 +105,15 @@ class Storage(ABC):
         downloads — without Content-Disposition, browsers sniff the
         bytes and rename .conda files to .zip based on their ZIP magic.
         """
+        staged = await self.stage_stream(
+            key,
+            chunks,
+            content_type=content_type,
+            content_disposition=content_disposition,
+            expected_size=expected_size,
+        )
+        await staged.publish()
+        return staged.size
 
     @abstractmethod
     async def get(self, key: str) -> bytes: ...
@@ -142,6 +203,56 @@ class Storage(ABC):
     async def presign_get(self, key: str, expires_in: int) -> str: ...
 
 
+#: A smaller object is held in memory whole and sent when it is published;
+#: a larger one goes out in parts of this size as it is written.
+WRITER_BUFFER = 10 * 1024 * 1024
+
+#: Parts of one object sent at once. They go out in the background, each
+#: in memory until it has been sent, and nothing but closing the writer
+#: waits for them: flush() does not.
+WRITER_CONCURRENCY = 4
+
+#: Most a writer keeps in memory, and so most that is still to be sent
+#: when its object is published: the parts in flight and the next one.
+WRITER_MEMORY = WRITER_BUFFER * (1 + WRITER_CONCURRENCY)
+
+
+class _ObstoreStagedObject(StagedObject):
+    """An obstore writer that has all its bytes. Closing it is publishing."""
+
+    def __init__(self, key: str, writer: Any, size: int) -> None:
+        self.size = size
+        self._key = key
+        self._writer: Any | None = writer
+
+    async def publish(self) -> None:
+        writer, self._writer = self._writer, None
+        if writer is None:
+            raise RuntimeError(f"{self._key} was already published or aborted")
+        await writer.close()
+
+    async def abort(self) -> None:
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            await _abort_writer(self._key, writer, RuntimeError("write aborted"))
+
+
+async def _abort_writer(key: str, writer: Any, exc: BaseException) -> None:
+    """Drop an unfinished writer. Logs a failure rather than raising it.
+
+    close() is what publishes the object, however little of it was
+    written, so it must not run here. Leaving the writer's context with
+    an error is obstore's abort: it removes LocalStore's staging file and
+    the parts of an S3 multipart upload.
+    """
+    try:
+        await writer.__aexit__(type(exc), exc, exc.__traceback__)
+    except Exception as abort_exc:
+        # Nothing was published either way; what broke the write off is
+        # the error the caller has to see.
+        log.warning("storage.abort_failed", key=key, error=str(abort_exc))
+
+
 class ObstoreStorage(Storage):
     """Unified wrapper over any obstore ObjectStore (S3, Azure, GCS, Local, Memory)."""
 
@@ -153,14 +264,15 @@ class ObstoreStorage(Storage):
         # obstore handles content-type via extension; explicit override not wired yet.
         await obstore.put_async(self._store, key, data)
 
-    async def put_stream(
+    async def stage_stream(
         self,
         key: str,
         chunks: AsyncIterator[bytes],
         *,
         content_type: str | None = None,
         content_disposition: str | None = None,
-    ) -> int:
+        expected_size: int | None = None,
+    ) -> StagedObject:
         # LocalStore doesn't implement put_opts with attributes (the error
         # doesn't surface until .close()); skip them there. The repodata
         # router sets the right headers on StreamingResponse for local
@@ -174,15 +286,24 @@ class ObstoreStorage(Storage):
             if content_disposition:
                 attributes["Content-Disposition"] = content_disposition
             kwargs["attributes"] = attributes
-        writer = obstore.open_writer_async(self._store, key, **kwargs)
+        writer = obstore.open_writer_async(
+            self._store,
+            key,
+            buffer_size=WRITER_BUFFER,
+            max_concurrency=WRITER_CONCURRENCY,
+            **kwargs,
+        )
         total = 0
         try:
             async for chunk in chunks:
                 await writer.write(chunk)
                 total += len(chunk)
-        finally:
-            await writer.close()
-        return total
+            if expected_size is not None and total != expected_size:
+                raise ValueError(f"storage accepted {total} of {expected_size} bytes")
+        except (Exception, asyncio.CancelledError) as exc:
+            await _abort_writer(key, writer, exc)
+            raise
+        return _ObstoreStagedObject(key, writer, total)
 
     async def get(self, key: str) -> bytes:
         result = await obstore.get_async(self._store, key)
