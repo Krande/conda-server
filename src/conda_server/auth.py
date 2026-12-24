@@ -9,11 +9,16 @@ from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from conda_server.config import get_settings
+from conda_server.config import DEFAULT_SESSION_SECRET, AuthSettings, get_settings
 from conda_server.db import SessionDep
+from conda_server.logging import get_logger
 from conda_server.models import ApiKey, Channel, ChannelMember, User
 
+log = get_logger(__name__)
+
 TOKEN_PREFIX = "cs_"
+
+MIN_SESSION_SECRET_LENGTH = 32
 
 # Ordered from least to most privileged. Server-level admin outranks any
 # per-channel role and is tracked separately as "admin".
@@ -218,6 +223,33 @@ def _extract_bearer(request: Request) -> str | None:
     if not header or not header.lower().startswith("bearer "):
         return None
     return header[7:].strip() or None
+
+
+def check_session_secret(auth: AuthSettings) -> None:
+    """Refuse a session secret that others know or can guess.
+
+    Whoever has it can forge a session cookie for any user, an admin included.
+    Called where the server is built and not by the settings themselves: the
+    migrations and the CLI load those too, and need no session secret.
+    """
+    if not auth.session_secret:
+        problem = "is empty"
+    elif auth.session_secret == DEFAULT_SESSION_SECRET:
+        problem = "is the built-in default, which is public"
+    elif len(auth.session_secret) < MIN_SESSION_SECRET_LENGTH:
+        problem = f"is shorter than {MIN_SESSION_SECRET_LENGTH} characters"
+    else:
+        return
+    if not auth.session_https_only:
+        log.warning("weak session secret", problem=f"auth.session_secret {problem}")
+        return
+    raise RuntimeError(
+        f"The session secret {problem}, so session cookies could be forged. "
+        "Set CONDA_SERVER_AUTH__SESSION_SECRET (auth.session_secret in conda-server.toml) "
+        "to the output of: openssl rand -hex 32. "
+        "Only for local development over plain http, set "
+        "CONDA_SERVER_AUTH__SESSION_HTTPS_ONLY=false (auth.session_https_only=false) instead."
+    )
 
 
 def _has_session(request: Request) -> bool:
