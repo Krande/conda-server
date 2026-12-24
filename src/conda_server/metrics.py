@@ -76,4 +76,9 @@ REINDEX_DURATION = Histogram(
 
 async def metrics_endpoint() -> Response:
     """Starlette/FastAPI-compatible handler that renders the default registry."""
-    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+    return Response(
+        generate_latest(),
+        media_type=CONTENT_TYPE_LATEST,
+        # Labels name every channel, private ones included.
+        headers={"Cache-Control": "no-store"},
+    )

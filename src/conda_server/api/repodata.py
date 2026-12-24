@@ -10,6 +10,7 @@ from sqlalchemy import select
 from starlette.convertors import Convertor, register_url_convertor
 
 from conda_server.auth import current_user_optional, visible_channel_or_404
+from conda_server.cache_control import mark_private
 from conda_server.config import get_settings
 from conda_server.db import SessionDep
 from conda_server.indexer import repodata_payload
@@ -106,6 +107,8 @@ async def get_channel_file(
     # Subdir validity is enforced at route level by the :subdir convertor,
     # so this handler only sees real conda subdirs.
     channel = await visible_channel_or_404(session, channel_name, user)
+    if channel.private:
+        mark_private(request)
 
     head_only = request.method == "HEAD"
 

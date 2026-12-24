@@ -237,14 +237,12 @@ async def store_one_package(
             _chunks(),
             content_type=content_type,
             content_disposition=f'attachment; filename="{filename}"',
-        )
-        if written != spooled:
             # The record about to be published carries the hash of the
-            # bytes we spooled; a different length in storage means it
-            # describes an object that isn't there. Refuse rather than
-            # index it — an unlisted archive is recoverable, an index
-            # entry no client can verify is what breaks every install.
-            raise ValueError(f"storage accepted {written} of {spooled} bytes")
+            # bytes we spooled; a different length in storage would mean it
+            # describes an object that isn't there. Refused before the
+            # object is published, so an archive already at the key stays.
+            expected_size=spooled,
+        )
 
         UPLOADS_TOTAL.labels(channel=channel.name, subdir=subdir).inc()
         UPLOAD_BYTES.labels(channel=channel.name).inc(written)
@@ -419,3 +417,19 @@ async def run_reindex_by_name(
             REINDEX_RUNS.labels(channel=channel_name, result="missing").inc()
             return None
         return await run_reindex(session, storage, channel, verify=verify)
+
+
+async def channel_is_gone(channel_name: str) -> bool:
+    """Whether the channel was deleted, for work that failed while it ran.
+
+    By name, because SQLite gives the id of a deleted channel to a new one.
+    ``False`` if the database can't say: the caller then handles the failure
+    it has, which this one must not replace.
+    """
+    try:
+        async with get_sessionmaker()() as session:
+            found = await session.scalar(select(Channel.id).where(Channel.name == channel_name))
+    except Exception as exc:
+        log.warning("channel.lookup_failed", channel=channel_name, error=str(exc))
+        return False
+    return found is None
