@@ -6,7 +6,6 @@ from collections.abc import AsyncIterator
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 os.environ.setdefault("CONDA_SERVER_DATABASE__URL", "sqlite+aiosqlite:///:memory:")
 os.environ.setdefault("CONDA_SERVER_STORAGE__BACKEND", "local")
@@ -17,18 +16,15 @@ os.environ.setdefault("CONDA_SERVER_AUTH__SESSION_HTTPS_ONLY", "false")
 
 @pytest_asyncio.fixture
 async def app():
-    from conda_server import db as db_module
     from conda_server.app import create_app
     from conda_server.config import reset_settings
-    from conda_server.db import Base
+    from conda_server.db import Base, configure_engine, dispose_engine
     from conda_server.storage import reset_storage
 
     reset_settings()
     reset_storage()
     # Each test gets a fresh in-memory SQLite engine so schema state doesn't leak.
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
-    db_module._engine = engine
-    db_module._sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
+    engine = configure_engine("sqlite+aiosqlite:///:memory:")
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -37,9 +33,7 @@ async def app():
     try:
         yield app
     finally:
-        await engine.dispose()
-        db_module._engine = None
-        db_module._sessionmaker = None
+        await dispose_engine()
 
 
 @pytest_asyncio.fixture

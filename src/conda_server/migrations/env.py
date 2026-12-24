@@ -45,6 +45,9 @@ def _run_sync(connection: Connection) -> None:
 
 
 async def run_migrations_online_async() -> None:
+    # An engine of its own, not the server's, which enforces foreign keys on
+    # SQLite: batch mode drops and recreates a table to alter it, and with
+    # enforcement the DROP would delete every row that refers to the table.
     connectable = async_engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",

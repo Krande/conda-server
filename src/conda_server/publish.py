@@ -417,3 +417,19 @@ async def run_reindex_by_name(
             REINDEX_RUNS.labels(channel=channel_name, result="missing").inc()
             return None
         return await run_reindex(session, storage, channel, verify=verify)
+
+
+async def channel_is_gone(channel_name: str) -> bool:
+    """Whether the channel was deleted, for work that failed while it ran.
+
+    By name, because SQLite gives the id of a deleted channel to a new one.
+    ``False`` if the database can't say: the caller then handles the failure
+    it has, which this one must not replace.
+    """
+    try:
+        async with get_sessionmaker()() as session:
+            found = await session.scalar(select(Channel.id).where(Channel.name == channel_name))
+    except Exception as exc:
+        log.warning("channel.lookup_failed", channel=channel_name, error=str(exc))
+        return False
+    return found is None
