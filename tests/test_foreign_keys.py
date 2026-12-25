@@ -176,7 +176,7 @@ def test_a_cli_command_enforces_foreign_keys(tmp_path, monkeypatch):
 
     monkeypatch.setenv("CONDA_SERVER_DATABASE__URL", f"sqlite+aiosqlite:///{tmp_path / 'cli.db'}")
     monkeypatch.setattr(cli, "_resolve_channel", _probe)
-    monkeypatch.setattr(cli, "configure_logging", lambda _: None)
+    monkeypatch.setattr(cli, "configure_logging", lambda *_, **__: None)
     reset_settings()
     try:
         CliRunner().invoke(cli.app, ["channel", "members", "one"])
