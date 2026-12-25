@@ -9,15 +9,15 @@ import {
   useBackfillJob,
   useDeleteChannel,
   useReindexChannel,
+  useSetMirrorRetention,
 } from "@/lib/queries";
-import { cn } from "@/lib/cn";
 import type { Channel } from "@/lib/types";
 
 /**
  * Card shown on the ChannelDetail page for owners + server-admins.
  * Writers can upload via the upload card but need owner+ to trigger a
- * manual reindex or delete the channel entirely. A mirror only offers
- * the delete.
+ * manual reindex or delete the channel entirely. A mirror offers
+ * its retention in place of the reindex and the backfill.
  */
 export function ChannelAdminCard({ channel }: { channel: Channel }) {
   const reindex = useReindexChannel();
@@ -73,14 +73,11 @@ export function ChannelAdminCard({ channel }: { channel: Channel }) {
           </div>
         )}
 
+        {mirror && <MirrorRetentionSection channel={channel} />}
+
         <BackfillAboutSection channelName={channel.name} mirror={mirror} />
 
-        <div
-          className={cn(
-            "space-y-2",
-            !mirror && "border-t border-amber-200 pt-4 dark:border-amber-900/60",
-          )}
-        >
+        <div className="space-y-2 border-t border-amber-200 pt-4 dark:border-amber-900/60">
           <div>
             <div className="text-sm font-medium text-red-800 dark:text-red-300">Delete channel</div>
             <p className="text-xs text-slate-600 dark:text-slate-400">
@@ -204,5 +201,53 @@ function BackfillAboutSection({
       {start.error && <ErrorState error={start.error} />}
       {job.error && <ErrorState error={job.error} />}
     </div>
+  );
+}
+
+/**
+ * How long a mirror keeps the packages it has fetched. The first section of
+ * a mirror's card, so it has no line above it.
+ */
+function MirrorRetentionSection({ channel }: { channel: Channel }) {
+  const save = useSetMirrorRetention();
+  const saved = channel.mirror_retention_days?.toString() ?? "";
+  const [days, setDays] = useState(saved);
+
+  const handleSave = (e: React.FormEvent) => {
+    e.preventDefault();
+    save.mutate({ name: channel.name, days: days ? Number(days) : null });
+  };
+
+  return (
+    <form onSubmit={handleSave} className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <label htmlFor="mirror-retention" className="min-w-0 flex-1">
+          <span className="block text-sm font-medium text-slate-900 dark:text-slate-100">
+            Delete fetched packages after (days)
+          </span>
+          <span className="block text-xs text-slate-600 dark:text-slate-400">
+            Counted from when a package was fetched, checked once a day. It is fetched again when
+            needed, unless the upstream has removed it. Leave empty to keep packages for good.
+          </span>
+        </label>
+        <div className="flex items-center gap-2">
+          <div className="w-28">
+            <Input
+              id="mirror-retention"
+              type="number"
+              min="1"
+              max="3650"
+              placeholder="for good"
+              value={days}
+              onChange={(e) => setDays(e.target.value)}
+            />
+          </div>
+          <Button type="submit" variant="secondary" loading={save.isPending} disabled={days === saved}>
+            Save
+          </Button>
+        </div>
+      </div>
+      {save.error && <ErrorState error={save.error} />}
+    </form>
   );
 }
