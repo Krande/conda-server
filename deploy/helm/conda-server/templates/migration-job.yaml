@@ -1,4 +1,9 @@
-{{- if .Values.migrationJob.enabled }}
+{{- /*
+A pre-install hook runs before Helm creates anything else, so the Job is only
+used when all it needs exists already. In every other case the Deployment
+migrates in an init container; see "conda-server.migrateInHook".
+*/}}
+{{- if and .Values.migrationJob.enabled (include "conda-server.migrateInHook" .) }}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -23,6 +28,7 @@ spec:
     spec:
       restartPolicy: OnFailure
       automountServiceAccountToken: false
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1001
@@ -38,46 +44,6 @@ spec:
       hostAliases:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.postgresql.enabled }}
-      initContainers:
-        - name: wait-for-db
-          image: busybox:1.37
-          command: ["sh", "-c"]
-          args:
-            - |
-              until nc -z {{ include "conda-server.fullname" . }}-db 5432; do
-                echo "waiting for db..."
-                sleep 2
-              done
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-      {{- end }}
       containers:
-        - name: migrate
-          image: {{ include "conda-server.image" . }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          # args: not command: — preserves the Dockerfile's pixi
-          # shell-hook ENTRYPOINT so SSL_CERT_FILE/PATH/etc. are set.
-          args: ["alembic", "upgrade", "head"]
-          env:
-            - name: SSL_CERT_FILE
-              value: "/app/.pixi/envs/default/ssl/cacert.pem"
-            - name: DB_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "conda-server.secretName" . }}
-                  key: {{ .Values.secretKeys.dbPassword }}
-                  optional: {{ not .Values.postgresql.enabled }}
-            - name: CONDA_SERVER_DATABASE__URL
-              value: {{ include "conda-server.dbUrl" . | quote }}
-            - name: CONDA_SERVER_LOGGING__FORMAT
-              value: {{ .Values.app.logFormat | quote }}
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
+        {{- include "conda-server.migrateContainer" . | nindent 8 }}
 {{- end }}

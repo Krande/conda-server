@@ -16,6 +16,8 @@ imagePullSecrets: []
 
 # Number of API pods. Safe to scale once Postgres + S3 are externalised
 # (the bundled Postgres is single-pod, but the API itself is stateless).
+# More than one is refused with storage.backend=local on a volume that
+# pods can't share; see storage.persistence.
 replicas: 1
 
 # ---------------------------------------------------------------------
@@ -100,10 +102,29 @@ externalDatabase:
 # ---------------------------------------------------------------------
 storage:
   backend: local                # local | s3 | azure | gcs
-  url: "/data"                  # path for local, s3://bucket for S3
+  # local: an absolute path; s3: s3://bucket; gcs: gs://bucket;
+  # azure: az://container, or https://<account>.blob.core.windows.net/container
+  # when secrets.values.s3AccessKeyId doesn't name the account.
+  url: "/data"
   endpoint: ""                  # Required for non-AWS S3 (e.g. https://garage-s3.example.com)
   region: ""                    # us-east-1 is a safe self-hosted default
   presignTtlSeconds: 900
+  # Volume for backend=local, mounted at storage.url. Not used otherwise.
+  persistence:
+    # false keeps the packages in an emptyDir: they are LOST whenever the
+    # pod is replaced. Only for throwaway installs.
+    enabled: true
+    size: 10Gi
+    # Empty uses the cluster's default storage class.
+    storageClassName: ""
+    # With ReadWriteOnce the chart allows one replica and stops the old pod
+    # before it starts the new one. For more replicas use ReadWriteMany (if
+    # the storage class has it) or, better, object storage. Set it for an
+    # existingClaim too: the chart can't see what that claim allows.
+    accessModes: [ReadWriteOnce]
+    # Name of a claim you made yourself; the chart then creates none. The
+    # server runs as user and group 1001.
+    existingClaim: ""
 
 # ---------------------------------------------------------------------
 # Secrets
@@ -122,6 +143,11 @@ secrets:
     oidcClientId: ""
     oidcClientSecret: ""
     dbPassword: ""              # Used by both bundled + external pg via $(VAR) substitution.
+    # Credentials of every object storage, not only s3. All optional: left
+    # empty, the pod's own cloud identity is used.
+    #   s3:    access key id + secret access key
+    #   azure: storage account name + account key
+    #   gcs:   s3SecretAccessKey only, the service-account JSON itself
     s3AccessKeyId: ""
     s3SecretAccessKey: ""
 
@@ -196,9 +222,12 @@ networkPolicy:
     - traefik
 
 # ---------------------------------------------------------------------
-# Migration Job — runs `alembic upgrade head` as a Helm pre-install/
-# pre-upgrade hook so the API pod doesn't crash-loop while the schema
-# is behind. Disable if you run alembic out of band.
+# Migrations — `alembic upgrade head` before the new API pods serve.
+# With an external database and secrets.existingSecret it runs as a Helm
+# pre-install/pre-upgrade hook Job. When the chart creates the Secret or
+# Postgres, which don't exist yet at that point, it runs in an init
+# container of the API pod instead. `enabled: false` turns off both: use
+# it if you run alembic out of band. backoffLimit is for the Job only.
 # ---------------------------------------------------------------------
 migrationJob:
   enabled: true
@@ -245,6 +274,10 @@ blobCors:
 # ---------------------------------------------------------------------
 k8up:
   enabled: false
+  # Image with the pg_dump that dumps the database, bundled or external.
+  # Empty uses postgresql.image. pg_dump refuses a server newer than itself,
+  # so set e.g. postgres:17-alpine for an external Postgres 17.
+  image: ""
   # restic repo password Secret + REST credentials Secret. Names must
   # match what the cluster's k8up operator expects (override to match
   # your own naming convention).

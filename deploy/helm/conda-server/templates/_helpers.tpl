@@ -78,3 +78,94 @@ postgresql+asyncpg://conda-server:$(DB_PASSWORD)@{{ include "conda-server.fullna
 {{- required "Set externalDatabase.url or postgresql.enabled" .Values.externalDatabase.url -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+"true" when migrations run in a pre-install/pre-upgrade hook Job: only with an
+external database and an existing Secret. The bundled Postgres and the chart's
+own Secret are created after the pre-install hooks finish (and changed after
+the pre-upgrade ones), so a hook would wait for them forever or read the
+Secret's old content.
+*/}}
+{{- define "conda-server.migrateInHook" -}}
+{{- if and .Values.secrets.existingSecret (not .Values.postgresql.enabled) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+The container that brings the schema up to date, for the hook Job and for the
+Deployment's init container.
+*/}}
+{{- define "conda-server.migrateContainer" -}}
+- name: migrate
+  image: {{ include "conda-server.image" . }}
+  imagePullPolicy: {{ .Values.image.pullPolicy }}
+  # args: not command: — preserves the Dockerfile's pixi
+  # shell-hook ENTRYPOINT so SSL_CERT_FILE/PATH/etc. are set.
+  args: ["alembic", "upgrade", "head"]
+  env:
+    - name: SSL_CERT_FILE
+      value: "/app/.pixi/envs/default/ssl/cacert.pem"
+    - name: DB_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: {{ include "conda-server.secretName" . }}
+          key: {{ .Values.secretKeys.dbPassword }}
+          optional: {{ not .Values.postgresql.enabled }}
+    - name: CONDA_SERVER_DATABASE__URL
+      value: {{ include "conda-server.dbUrl" . | quote }}
+    - name: CONDA_SERVER_LOGGING__FORMAT
+      value: {{ .Values.app.logFormat | quote }}
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+{{- end -}}
+
+{{/*
+How storage.backend=local keeps its files: "" for the other backends,
+"ephemeral" for an emptyDir, "single" for a volume one node can mount and
+"shared" for one that several pods can. Refuses values that can't work.
+A release upgraded with --reuse-values has no storage.persistence at all, so
+every default is repeated here and in templates/storage.yaml.
+*/}}
+{{- define "conda-server.localStorage" -}}
+{{- if eq .Values.storage.backend "local" -}}
+{{- $url := .Values.storage.url -}}
+{{- if or (not (hasPrefix "/" $url)) (has (clean $url) (list "/" "/tmp")) -}}
+{{- fail (printf "storage.url must be an absolute directory other than / and /tmp when storage.backend=local, got %q" $url) -}}
+{{- end -}}
+{{- $p := .Values.storage.persistence | default dict -}}
+{{- $mode := "ephemeral" -}}
+{{- if dig "enabled" true $p -}}
+{{- $mode = ternary "shared" "single" (has "ReadWriteMany" ($p.accessModes | default list)) -}}
+{{- end -}}
+{{- if and (gt (int .Values.replicas) 1) (ne $mode "shared") -}}
+{{- fail (printf "replicas=%d needs storage all pods can write to: use s3, azure or gcs, or a volume with storage.persistence.accessModes=[ReadWriteMany]" (int .Values.replicas)) -}}
+{{- end -}}
+{{- $mode -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "conda-server.packagesClaim" -}}
+{{- dig "existingClaim" "" (.Values.storage.persistence | default dict) | default (printf "%s-packages" (include "conda-server.fullname" .)) -}}
+{{- end -}}
+
+{{/*
+externalDatabase.url as pg_dump reads it: without the SQLAlchemy driver, and
+of the query only asyncpg's "ssl", which libpq calls "sslmode" and gives the
+same values. The other options are for the server's driver; libpq refuses
+names it doesn't know.
+*/}}
+{{- define "conda-server.libpqUrl" -}}
+{{- $url := include "conda-server.dbUrl" . -}}
+{{- if not (regexMatch "^postgresql([+][a-z0-9_]+)?://" $url) -}}
+{{- fail "k8up.enabled dumps the database with pg_dump and needs a postgresql+asyncpg:// externalDatabase.url" -}}
+{{- end -}}
+{{- $parts := splitn "?" 2 $url -}}
+{{- regexReplaceAll "^postgresql[^:]*://" $parts._0 "postgresql://" -}}
+{{- with regexFind "(^|&)ssl=[a-z-]+" ($parts._1 | default "") -}}
+?sslmode={{ regexReplaceAll "^&?ssl=" . "" }}
+{{- end -}}
+{{- end -}}
