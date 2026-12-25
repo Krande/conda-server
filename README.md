@@ -80,7 +80,10 @@ You need **writer** access on the channel (see [Channels and access](#channels-a
 Drop one or more `.conda` or `.tar.bz2` archives on the **Upload packages**
 card on the channel's page. The server reads the platform from each archive's
 `info/index.json`, so the client doesn't choose where a file goes. A package
-is listed in `repodata.json` by the time the upload reports success.
+is listed in `repodata.json` by the time the upload reports success. The file
+name has to be the archive's own `<name>-<version>-<build>`. A channel can hold
+the same build in both formats: they are two files, listed and deleted
+separately.
 
 ![The upload card with two archives picked and ready to upload](docs/screenshots/upload.png)
 

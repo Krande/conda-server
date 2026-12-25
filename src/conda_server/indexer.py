@@ -44,7 +44,7 @@ from typing import Any
 import rattler
 import rattler.index
 import zstandard
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from conda_server.config import StorageSettings, get_settings, resolve_path
@@ -344,6 +344,8 @@ async def _known_entries(
         select(PackageVersion, Package.name)
         .join(Package, PackageVersion.package_id == Package.id)
         .where(Package.channel_id == channel.id)
+        # Of two rows for one file, the later one describes it.
+        .order_by(PackageVersion.id)
     )
     entries: dict[tuple[str, str], dict[str, Any]] = {}
     for row, package_name in result:
@@ -550,21 +552,56 @@ async def upsert_version(
     after a publish would report spurious updates forever.
     """
     pkg = await _get_or_create_package(session, channel, info["name"])
+    # In the whole channel: the file may have a row under another package.
     result = await session.execute(
-        select(PackageVersion).where(
-            PackageVersion.package_id == pkg.id,
+        select(PackageVersion)
+        .join(Package, PackageVersion.package_id == Package.id)
+        .where(
+            Package.channel_id == channel.id,
             PackageVersion.subdir == subdir,
             PackageVersion.filename == filename,
         )
+        .order_by(PackageVersion.id)
     )
-    row = result.scalar_one_or_none()
-    if row is None:
+    rows = list(result.scalars())
+    if not rows:
         row = _build_version(pkg.id, subdir, filename, info)
         session.add(row)
-    else:
-        _apply_version(row, subdir, filename, info)
+        await session.flush()
+        return row
+    row, left = await _settle_rows(session, rows, pkg.id)
+    _apply_version(row, subdir, filename, info)
     await session.flush()
+    await _drop_empty_packages(session, left)
     return row
+
+
+async def _settle_rows(
+    session: AsyncSession, rows: list[PackageVersion], package_id: int
+) -> tuple[PackageVersion, set[int]]:
+    """Leave one row for a file, under the package its archive names.
+
+    A file has a row under another package if an archive of that package was
+    published as this file before, or if its file name spells the package
+    otherwise. The constraint does not see that, as it includes the package.
+    Returns the row and the packages that lost one.
+    """
+    row = next((r for r in rows if r.package_id == package_id), rows[0])
+    left = {r.package_id for r in rows} - {package_id}
+    for other in rows:
+        if other is not row:
+            await session.delete(other)
+    row.package_id = package_id
+    return row, left
+
+
+async def _drop_empty_packages(session: AsyncSession, package_ids: set[int]) -> None:
+    """Delete those of the packages that have no file any more."""
+    if package_ids:
+        has_files = select(PackageVersion.id).where(PackageVersion.package_id == Package.id)
+        await session.execute(
+            delete(Package).where(Package.id.in_(package_ids), ~has_files.exists())
+        )
 
 
 async def write_repodata(
@@ -649,10 +686,11 @@ async def _sync_db_from_repodata(
         select(PackageVersion)
         .join(Package, PackageVersion.package_id == Package.id)
         .where(Package.channel_id == channel.id)
+        .order_by(PackageVersion.id)
     )
-    existing: dict[tuple[str, str], PackageVersion] = {
-        (v.subdir, v.filename): v for v in result.scalars()
-    }
+    existing: dict[tuple[str, str], list[PackageVersion]] = {}
+    for v in result.scalars():
+        existing.setdefault((v.subdir, v.filename), []).append(v)
     seen: set[tuple[str, str]] = set()
     prefix = channel.storage_prefix.strip("/")
     # Packages whose artifacts moved in this pass, and the specific rows
@@ -661,6 +699,8 @@ async def _sync_db_from_repodata(
     # which is not complete until every subdir has been read.
     touched: set[int] = set()
     replaced: set[PackageVersion] = set()
+    # Packages that lost a file to the one its archive names.
+    left: set[int] = set()
 
     # Every index is read before any row is touched. Rows missing from an
     # index are deleted below, so a subdir whose repodata.json could not be
@@ -674,25 +714,31 @@ async def _sync_db_from_repodata(
             seen.add((subdir, filename))
             pkg = await _get_or_create_package(session, channel, info["name"])
 
-            existing_row = existing.get((subdir, filename))
-            if existing_row is None:
+            rows = existing.get((subdir, filename))
+            if rows is None:
                 row = _build_version(pkg.id, subdir, filename, info)
                 session.add(row)
                 touched.add(pkg.id)
                 added += 1
-            elif _version_changed(existing_row, info):
+                continue
+            existing_row, moved_from = await _settle_rows(session, rows, pkg.id)
+            removed += len(rows) - 1
+            left |= moved_from
+            if moved_from or _version_changed(existing_row, info):
                 if _should_recapture_about(existing_row, info):
                     replaced.add(existing_row)
                     touched.add(pkg.id)
                 _apply_version(existing_row, subdir, filename, info)
                 updated += 1
 
-    for orphan_key, orphan_row in existing.items():
+    for orphan_key, orphan_rows in existing.items():
         if orphan_key not in seen:
-            await session.delete(orphan_row)
-            removed += 1
+            for orphan_row in orphan_rows:
+                await session.delete(orphan_row)
+                removed += 1
 
     await session.flush()
+    await _drop_empty_packages(session, left)
     await _capture_about(session, storage, prefix, touched, replaced)
     await session.flush()
     return {"added": added, "updated": updated, "removed": removed}
