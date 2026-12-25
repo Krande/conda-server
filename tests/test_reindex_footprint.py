@@ -186,8 +186,10 @@ async def test_reindex_disk_use_is_bounded_by_one_archive(app, watched):
     # Lower bound first, so the upper bound cannot pass by measuring
     # nothing: if the temp redirect stopped working, or the reindex
     # stopped touching disk in a way this can see, that is a broken
-    # instrument rather than a fixed bug, and it should say so.
-    assert storage.peak >= one_archive, (
+    # instrument rather than a fixed bug, and it should say so. Not the
+    # whole archive: its last few KiB can still be in the file's write
+    # buffer when the fetch ends.
+    assert storage.peak >= 0.9 * one_archive, (
         f"expected to observe one archive on disk, saw {storage.peak} bytes — "
         "the measurement is not watching the right directory"
     )

@@ -7,6 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.convertors import Convertor, register_url_convertor
 
 from conda_server.auth import current_user_optional, visible_channel_or_404
@@ -110,14 +111,25 @@ async def get_channel_file(
     if channel.private:
         mark_private(request)
 
+    is_package = filename.endswith((".conda", ".tar.bz2"))
+    if is_package:
+        await _package_listed_or_404(session, channel, subdir, filename)
+
+    # The last use of the database. FastAPI closes the session only after
+    # the body is sent, so without this each download would keep a pooled
+    # connection until its last byte, and a few slow ones would leave none
+    # for the other routes. Nothing was written, and the channel's columns
+    # stay readable; its relationships can no longer be loaded.
+    await session.close()
+
     head_only = request.method == "HEAD"
 
     if filename in REPODATA_FILES:
-        return await _serve_repodata(channel, subdir, filename, session, head_only)
+        return await _serve_repodata(channel, subdir, filename, head_only)
     if _is_shard(filename):
         return await _serve_shard(channel, subdir, filename, head_only)
-    if filename.endswith((".conda", ".tar.bz2")):
-        return await _serve_package(channel, subdir, filename, session, head_only)
+    if is_package:
+        return await _serve_package(channel, subdir, filename, head_only)
 
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="file not found")
 
@@ -126,7 +138,6 @@ async def _serve_repodata(
     channel: Channel,
     subdir: str,
     filename: str,
-    session: SessionDep,
     head_only: bool = False,
 ) -> Response:
     storage = get_storage()
@@ -181,7 +192,7 @@ async def _serve_repodata(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="repodata artifact not found; run reindex or configure mirror",
         )
-    payload = await repodata_payload(session, channel, subdir)
+    payload = repodata_payload(subdir)
     body = json.dumps(payload, separators=(",", ":")).encode()
     return Response(
         content=body,
@@ -242,20 +253,12 @@ async def _serve_shard(
         )
 
 
-async def _serve_package(
-    channel: Channel,
-    subdir: str,
-    filename: str,
-    session: SessionDep,
-    head_only: bool = False,
-) -> Response:
-    storage = get_storage()
-    key = f"{channel.storage_prefix.strip('/')}/{subdir}/{filename}"
-    settings = get_settings()
-
+async def _package_listed_or_404(
+    session: AsyncSession, channel: Channel, subdir: str, filename: str
+) -> None:
     # For non-mirror channels we enforce an ACL by filename via the DB. Mirror
     # channels trust upstream — any filename upstream serves is fair game —
-    # so the DB lookup is skipped and we go straight to fetch-if-missing.
+    # so the DB lookup is skipped and the file is fetched if missing.
     if not channel.mirror_url:
         result = await session.execute(
             select(PackageVersion)
@@ -268,6 +271,17 @@ async def _serve_package(
         )
         if result.scalar_one_or_none() is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="package not found")
+
+
+async def _serve_package(
+    channel: Channel,
+    subdir: str,
+    filename: str,
+    head_only: bool = False,
+) -> Response:
+    storage = get_storage()
+    key = f"{channel.storage_prefix.strip('/')}/{subdir}/{filename}"
+    settings = get_settings()
 
     if head_only:
         return await _head_mirror_content(channel, subdir, filename, storage, key)
