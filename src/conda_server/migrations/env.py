@@ -17,7 +17,9 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 settings = get_settings()
-config.set_main_option("sqlalchemy.url", settings.database.url)
+# The option is read back through configparser, where a bare % (as in a password
+# with an encoded @, %40) starts an interpolation: %% stands for a literal one.
+config.set_main_option("sqlalchemy.url", settings.database.url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 
