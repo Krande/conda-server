@@ -1,11 +1,14 @@
 """Background maintenance sweeps that run inside the API pod.
 
-The first always runs; the other two are driven by ``CleanupSettings`` and
+The first two always run; the others are driven by ``CleanupSettings`` and
 independently disableable:
 
 * **Channel storage wipes** — finishes clearing the storage of deleted
   channels when the wipe started by the delete request failed or was cut
   short by a restart. See ``conda_server.channel_storage``.
+* **Mirror retention** — once a day, deletes what mirror channels have kept
+  for longer than their own ``mirror_retention_days``. Channels without one
+  keep everything. See ``conda_server.mirror_retention``.
 * **Import job prune** — TTL delete of terminal ``ImportJob`` rows so the
   table doesn't accumulate one row per import forever.
 * **About backfill trickle** — opens a small, fixed number of archives
@@ -21,7 +24,7 @@ the rate. It shares its runner with the admin-triggered job and the CLI,
 so the "already inspected" stamp means the three can never duplicate
 each other's work.
 
-Anything that touches storage lifecycle (orphan blobs, abandoned S3
+Any other storage lifecycle (orphan blobs, abandoned S3
 multipart uploads) is intentionally left to the storage backend's own
 rules — see deploying.md for the bucket-level config.
 """
@@ -29,6 +32,7 @@ rules — see deploying.md for the bucket-level config.
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import delete, select
@@ -39,11 +43,15 @@ from conda_server.config import get_settings
 from conda_server.db import get_sessionmaker
 from conda_server.issue_report import report_exception
 from conda_server.logging import get_logger
+from conda_server.mirror_retention import prune_mirrors
 from conda_server.models import Channel, ImportJob
 from conda_server.publish import channel_is_gone
 from conda_server.storage import get_storage
 
 log = get_logger(__name__)
+
+# It lists the whole storage of each channel concerned, so not with every tick.
+_MIRROR_PRUNE_SECONDS = 86400
 
 
 async def prune_import_jobs(*, max_age: timedelta) -> int:
@@ -133,6 +141,7 @@ async def cleanup_loop() -> None:
 
     interval = max(60, cfg.interval_seconds)
     ttl = timedelta(days=cfg.import_job_ttl_days)
+    mirrors_pruned: float | None = None
     while True:
         try:
             await run_pending_wipes()
@@ -141,6 +150,16 @@ async def cleanup_loop() -> None:
         except Exception as exc:
             report_exception(exc, kind="job", where="cleanup sweep")
             log.exception("cleanup.sweep_failed")
+
+        if mirrors_pruned is None or time.monotonic() - mirrors_pruned >= _MIRROR_PRUNE_SECONDS:
+            mirrors_pruned = time.monotonic()
+            try:
+                await prune_mirrors()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                report_exception(exc, kind="job", where="cleanup sweep")
+                log.exception("cleanup.sweep_failed")
 
         if prune_enabled:
             try:
