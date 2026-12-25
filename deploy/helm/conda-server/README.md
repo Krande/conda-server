@@ -163,6 +163,11 @@ release history.
 The expected key names are configurable via `secretKeys.*` so an
 existing Vault layout can map to the chart without renames.
 
+Generate the session secret with `openssl rand -hex 32`. The API pod
+refuses to start when it is empty, the built-in default or shorter than
+32 characters, unless `app.sessionHttpsOnly` is `false`. The migration
+Job doesn't need it.
+
 ## Things the chart deliberately leaves out
 
 - **OIDC provider config** — manual, IdP-specific (see

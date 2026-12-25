@@ -78,6 +78,7 @@ from conda_server.publish import (
     VALID_SUBDIRS,
     PackageExists,
     StoredPackage,
+    channel_is_gone,
     channel_write_lock,
     package_name_str,
     publish_uploads,
@@ -1067,6 +1068,22 @@ async def get_import_job(
     return _job_to_out(job, channel.name)
 
 
+async def _live_job[Job: (ImportJob, MaintenanceJob)](
+    session: AsyncSession, model: type[Job], job_id: int, channel_name: str
+) -> Job | None:
+    """The job's row, or ``None`` once it has gone with its channel.
+
+    The id alone is not enough: SQLite gives the ids of deleted rows to
+    later ones, so it may by now be the job of another channel.
+    """
+    job: Job | None = await session.scalar(
+        select(model)
+        .join(Channel, Channel.id == model.channel_id)
+        .where(model.id == job_id, Channel.name == channel_name)
+    )
+    return job
+
+
 async def _run_import_job(
     *,
     job_id: int,
@@ -1091,7 +1108,7 @@ async def _run_import_job(
     # Mark the job running. A separate session — committed quickly so
     # the GET status endpoint can pick it up.
     async with sm() as s:
-        job = await s.get(ImportJob, job_id)
+        job = await _live_job(s, ImportJob, job_id, channel_name)
         if job is None:
             log.warning("import.job_missing", job_id=job_id)
             return
@@ -1108,7 +1125,7 @@ async def _run_import_job(
         written: int,
     ) -> None:
         async with progress_lock, sm() as s:
-            j = await s.get(ImportJob, job_id)
+            j = await _live_job(s, ImportJob, job_id, channel_name)
             if j is None:
                 return
             j.results = [*list(j.results or []), entry]
@@ -1128,7 +1145,7 @@ async def _run_import_job(
             try:
                 async with sm() as s:
                     chan = await s.get(Channel, channel_id)
-                    if chan is None:
+                    if chan is None or chan.name != channel_name:
                         raise RuntimeError("channel disappeared")
                     written = await _import_one_package(
                         client=client,
@@ -1166,9 +1183,15 @@ async def _run_import_job(
                                     "job_id": job_id,
                                 },
                             )
+                    # The channel may have gone during the download, and
+                    # its id to a new one.
+                    if await _live_job(s, ImportJob, job_id, channel_name) is None:
+                        raise RuntimeError("channel disappeared")
                     await s.commit()
                 await _record_progress(entry=entry, ok=True, written=written)
             except Exception as exc:
+                if await channel_is_gone(channel_name):
+                    return
                 # ValueError is a refused or unreachable upstream file,
                 # reported in the job's results; anything else is ours.
                 if not isinstance(exc, ValueError):
@@ -1190,7 +1213,7 @@ async def _run_import_job(
                 f"packages stored but reindex failed: {exc}; run reindex"
             ) from exc
         async with sm() as s:
-            j = await s.get(ImportJob, job_id)
+            j = await _live_job(s, ImportJob, job_id, channel_name)
             if j is not None:
                 # Partial success is still "completed"; callers inspect
                 # failed_count and per-item results to see what broke.
@@ -1204,6 +1227,9 @@ async def _run_import_job(
             completed=len(items),
         )
     except Exception as exc:
+        if await channel_is_gone(channel_name):
+            log.info("import.channel_deleted", job_id=job_id, channel=channel_name)
+            return
         report_exception(exc, kind="import", where="import job")
         log.exception(
             "import.job_failed",
@@ -1211,7 +1237,7 @@ async def _run_import_job(
             channel=channel_name,
         )
         async with sm() as s:
-            j = await s.get(ImportJob, job_id)
+            j = await _live_job(s, ImportJob, job_id, channel_name)
             if j is not None:
                 j.status = "failed"
                 j.error = str(exc)[:_JOB_ERROR_MAX]
@@ -1324,6 +1350,7 @@ async def _import_one_package(
             _chunks(),
             content_type=content_type,
             content_disposition=f'attachment; filename="{filename}"',
+            expected_size=spooled,
         )
 
         # Create rows inline so imported_from lands. The background
@@ -1668,7 +1695,7 @@ async def _run_about_backfill(*, job_id: int, channel_id: int, channel_name: str
     storage = get_storage()
 
     async with sm() as session:
-        job = await session.get(MaintenanceJob, job_id)
+        job = await _live_job(session, MaintenanceJob, job_id, channel_name)
         if job is None:
             log.warning("about.backfill_job_missing", job_id=job_id)
             return
@@ -1678,14 +1705,14 @@ async def _run_about_backfill(*, job_id: int, channel_id: int, channel_name: str
     try:
         async with sm() as session:
             channel = await session.get(Channel, channel_id)
-            if channel is None:
+            if channel is None or channel.name != channel_name:
                 raise RuntimeError("channel disappeared")
 
             async def _on_progress(stats: BackfillStats) -> None:
                 # Separate session: the batch runner owns `session` and
                 # is mid-transaction on the version rows.
                 async with sm() as progress_session:
-                    j = await progress_session.get(MaintenanceJob, job_id)
+                    j = await _live_job(progress_session, MaintenanceJob, job_id, channel_name)
                     if j is None:
                         return
                     j.completed_count = stats.inspected
@@ -1703,7 +1730,7 @@ async def _run_about_backfill(*, job_id: int, channel_id: int, channel_name: str
             )
 
         async with sm() as session:
-            j = await session.get(MaintenanceJob, job_id)
+            j = await _live_job(session, MaintenanceJob, job_id, channel_name)
             if j is not None:
                 j.status = "completed"
                 j.completed_count = stats.inspected
@@ -1726,10 +1753,13 @@ async def _run_about_backfill(*, job_id: int, channel_id: int, channel_name: str
             failed=stats.failed,
         )
     except Exception as exc:
+        if await channel_is_gone(channel_name):
+            log.info("about.backfill_channel_deleted", job_id=job_id, channel=channel_name)
+            return
         report_exception(exc, kind="job", where="about backfill")
         log.exception("about.backfill_failed", job_id=job_id, channel=channel_name)
         async with sm() as session:
-            j = await session.get(MaintenanceJob, job_id)
+            j = await _live_job(session, MaintenanceJob, job_id, channel_name)
             if j is not None:
                 j.status = "failed"
                 j.error = str(exc)
@@ -1746,5 +1776,8 @@ async def _reindex_background(channel_name: str, verify: bool = False) -> None:
     try:
         await run_reindex_by_name(channel_name, get_storage(), verify=verify)
     except Exception as exc:
+        if await channel_is_gone(channel_name):
+            log.info("reindex.channel_deleted", channel=channel_name)
+            return
         report_exception(exc, kind="reindex", where="reindex")
         log.exception("reindex.failed", channel=channel_name, error=str(exc))

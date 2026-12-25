@@ -22,6 +22,11 @@ pixi run -e dev frontend-dev   # http://localhost:5173 (proxies /api to the back
 
 The default configuration uses SQLite and a local `./data` directory for package storage. Edit `conda-server.toml` (or set `CONDA_SERVER_*` env vars) to point at Postgres / S3 / Azure.
 
+`pixi run serve` is for local development only: it sets
+`session_https_only` to `false`, so the server starts without a session secret
+and logs a warning. Started any other way, the server refuses the default
+secret (see [Configuration](#configuration)).
+
 Signing in needs an OIDC provider (see [OIDC / SSO](#oidc--sso)); there is no
 dev login. Anonymous browsing of public channels works without one.
 
@@ -102,6 +107,11 @@ CONDA_SERVER_AUTH__OIDC__CLIENT_ID=...
 CONDA_SERVER_AUTH__OIDC__CLIENT_SECRET=...
 ```
 
+The session secret signs the session cookies. Generate one with
+`openssl rand -hex 32`. The server refuses to start with the default secret, or
+with fewer than 32 characters, unless `auth.session_https_only` is `false`.
+Migrations and the `conda-server` operator commands don't need one.
+
 ## OIDC / SSO
 
 Any OIDC-compliant provider works (Authentik, Keycloak, Authelia, Azure AD, Google, GitHub-as-OIDC). The server discovers endpoints via `{issuer}/.well-known/openid-configuration`.
@@ -158,7 +168,9 @@ Published images are pushed to the GitHub Container Registry on each
 release tag:
 
 ```bash
-docker run -p 8000:8000 ghcr.io/krande/conda-server:latest
+docker run -p 8000:8000 \
+  -e CONDA_SERVER_AUTH__SESSION_SECRET="$(openssl rand -hex 32)" \
+  ghcr.io/krande/conda-server:latest
 ```
 
 See [`docs/deploying.md`](./docs/deploying.md) for the full production

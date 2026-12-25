@@ -32,7 +32,8 @@ app:
   initialAdmins: []
 
   # Session cookie behaviour. Keep https=true unless you really are
-  # deploying over plain HTTP (dev only).
+  # deploying over plain HTTP (dev only). When true, the server refuses
+  # to start with a weak sessionSecret; when false it logs a warning.
   sessionHttpsOnly: true
 
   # Per-file and per-request size caps for admin uploads.
@@ -135,7 +136,8 @@ storage:
 secrets:
   existingSecret: ""
   # Plain string values; only consulted when existingSecret is unset.
-  # Generate sessionSecret with `openssl rand -hex 32`.
+  # Generate sessionSecret with `openssl rand -hex 32`. The server
+  # refuses to start with fewer than 32 characters.
   values:
     sessionSecret: ""
     oidcClientId: ""
