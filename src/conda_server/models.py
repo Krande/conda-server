@@ -66,9 +66,11 @@ class Channel(Base):
     repodata_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Mirror / proxy support. When set, requests for files not in local
     # storage are fetched from this upstream URL (no trailing slash), with
-    # packages cached forever and repodata cached for mirror_cache_seconds.
+    # packages kept and repodata cached for mirror_cache_seconds.
     mirror_url: Mapped[str | None] = mapped_column(String(512))
     mirror_cache_seconds: Mapped[int] = mapped_column(Integer, default=900)
+    # Days a fetched package is kept, None for good. See conda_server.mirror_retention.
+    mirror_retention_days: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     packages: Mapped[list[Package]] = relationship(
