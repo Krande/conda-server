@@ -24,7 +24,9 @@ import {
   type RecentUpload,
   type ResolveResult,
   type SearchResults,
+  type UploadResult,
 } from "./api";
+import type { UploadOptions } from "./http";
 import type {
   ApiTokenCreated,
   AuditEntry,
@@ -371,6 +373,25 @@ export function useImportPreview(channelName: string) {
     }
   >({
     mutationFn: (body) => channels.importPreview(channelName, body),
+  });
+}
+
+export function useUploadPackages(channelName: string) {
+  const qc = useQueryClient();
+  return useMutation<UploadResult[], Error, { files: File[] } & UploadOptions>({
+    mutationFn: ({ files, ...options }) =>
+      packages.upload(channelName, files, options),
+    // Offline, fail with a message instead of waiting at 0 %.
+    networkMode: "always",
+    // After a failure too: when the answer is lost or unreadable, files may
+    // have been stored all the same.
+    onSettled: () => {
+      // Also matches every single-package query of the channel.
+      qc.invalidateQueries({ queryKey: queryKeys.packages(channelName) });
+      qc.invalidateQueries({ queryKey: ["recent"] });
+      qc.invalidateQueries({ queryKey: ["search"] });
+      qc.invalidateQueries({ queryKey: ["resolve"] });
+    },
   });
 }
 

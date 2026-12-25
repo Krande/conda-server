@@ -25,7 +25,9 @@ export function UserMenu() {
       <Button
         size="sm"
         onClick={() => {
-          window.location.href = loginRedirectUrl(window.location.pathname);
+          window.location.href = loginRedirectUrl(
+            window.location.pathname + window.location.search,
+          );
         }}
       >
         Sign in

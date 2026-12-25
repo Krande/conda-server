@@ -1,15 +1,12 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { Button } from "@/components/ui/Button";
 import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { EmptyState, ErrorState } from "@/components/ui/EmptyState";
 import { Input } from "@/components/ui/Input";
 import { PageSpinner } from "@/components/ui/Spinner";
 import { useAuditActions, useAuditLog } from "@/lib/queries";
-import { loginRedirectUrl, useCurrentUser } from "@/lib/auth";
 
 export default function AdminAudit() {
-  const { isLoggedIn, isAdmin, isLoading: authLoading } = useCurrentUser();
   const actionsQ = useAuditActions();
 
   const [action, setAction] = useState("");
@@ -26,35 +23,6 @@ export default function AdminAudit() {
     [action, channel, actor],
   );
   const logQ = useAuditLog(query);
-
-  if (authLoading) return <PageSpinner />;
-
-  if (!isLoggedIn) {
-    return (
-      <EmptyState
-        title="Sign in required"
-        description="The audit log is restricted to server admins."
-        action={
-          <Button onClick={() => (window.location.href = loginRedirectUrl("/admin/audit"))}>
-            Sign in
-          </Button>
-        }
-      />
-    );
-  }
-  if (!isAdmin) {
-    return (
-      <EmptyState
-        title="Admin access required"
-        description="Only server admins can read the audit log."
-        action={
-          <Link to="/">
-            <Button variant="secondary">Back to home</Button>
-          </Link>
-        }
-      />
-    );
-  }
 
   return (
     <div className="space-y-6">

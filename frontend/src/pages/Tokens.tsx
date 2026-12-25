@@ -6,7 +6,6 @@ import { EmptyState, ErrorState } from "@/components/ui/EmptyState";
 import { Input } from "@/components/ui/Input";
 import { PageSpinner } from "@/components/ui/Spinner";
 import { RattlerBuildPublishTip } from "@/components/RattlerBuildPublishTip";
-import { useCurrentUser, loginRedirectUrl } from "@/lib/auth";
 import {
   useCreateToken,
   useRevokeToken,
@@ -18,7 +17,6 @@ import type { ApiTokenCreated } from "@/lib/types";
 const DEFAULT_EXPIRES_DAYS = "180";
 
 export default function Tokens() {
-  const { isLoggedIn, isLoading: authLoading } = useCurrentUser();
   const tokensQ = useTokens();
   const create = useCreateToken();
   const revoke = useRevokeToken();
@@ -26,25 +24,6 @@ export default function Tokens() {
   const [description, setDescription] = useState("");
   const [expiresDays, setExpiresDays] = useState<string>(DEFAULT_EXPIRES_DAYS);
   const [justCreated, setJustCreated] = useState<ApiTokenCreated | null>(null);
-
-  if (authLoading) return <PageSpinner />;
-  if (!isLoggedIn) {
-    return (
-      <EmptyState
-        title="Sign in required"
-        description="API tokens are scoped to your account."
-        action={
-          <Button
-            onClick={() => {
-              window.location.href = loginRedirectUrl("/tokens");
-            }}
-          >
-            Sign in
-          </Button>
-        }
-      />
-    );
-  }
 
   const handleCreate = async () => {
     const token = await create.mutateAsync({

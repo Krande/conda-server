@@ -2,7 +2,7 @@
 // Use these via the useQuery / useMutation hooks in queries.ts rather than
 // calling them directly from components.
 
-import { api } from "./http";
+import { ApiError, api, uploadForm, type UploadOptions } from "./http";
 import type {
   ApiToken,
   ApiTokenCreated,
@@ -210,6 +210,18 @@ export const upstream = {
   },
 };
 
+/** What became of one uploaded file. Some can be stored while others fail. */
+export interface UploadResult {
+  filename: string;
+  status?: "stored" | "error";
+  subdir?: string;
+  size?: number;
+  name?: string;
+  version?: string;
+  build?: string;
+  error?: string;
+}
+
 export const packages = {
   list: (channel: string, signal?: AbortSignal) =>
     api<Package[]>(
@@ -221,6 +233,27 @@ export const packages = {
       `/channels/${encodeURIComponent(channel)}/packages/${encodeURIComponent(name)}`,
       { signal },
     ),
+  upload: async (
+    channel: string,
+    files: File[],
+    options?: UploadOptions,
+  ): Promise<UploadResult[]> => {
+    const form = new FormData();
+    for (const f of files) form.append("files", f, f.name);
+    const { status, body } = await uploadForm(
+      `/channels/${encodeURIComponent(channel)}/packages`,
+      form,
+      options,
+    );
+    const results = (body as { results?: UploadResult[] } | null | undefined)?.results;
+    if (!Array.isArray(results) || results.length === 0) {
+      throw new ApiError(
+        status,
+        "the server didn't say what became of the files. Check the package list before uploading them again.",
+      );
+    }
+    return results;
+  },
   deleteVersion: (channel: string, subdir: string, filename: string) =>
     api<void>(
       `/channels/${encodeURIComponent(channel)}/packages/${encodeURIComponent(subdir)}/${encodeURIComponent(filename)}`,
