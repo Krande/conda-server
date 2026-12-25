@@ -18,6 +18,7 @@ from conda_server.db import get_sessionmaker
 from conda_server.models import Channel, User
 from conda_server.storage import LocalStore, ObstoreStorage
 from tests.conftest import make_session_cookie
+from tests.test_channel_admin import _stub_index
 
 
 async def _seed_admin() -> User:
@@ -73,20 +74,13 @@ async def test_upload_increments_upload_counters(app, client, tmp_path):
     store = ObstoreStorage(LocalStore(str(tmp_path)), supports_signing=False)
     storage_module.set_storage(store)
     try:
-
-        class _Idx:
-            subdir = "noarch"
-            name = "m"
-            version = "1.0"
-            build = "0"
-
         before = await client.get("/metrics")
         body = b"X" * 4096
         files = [("files", ("m-1.0-0.conda", body, "application/octet-stream"))]
         with (
             patch(
                 "conda_server.api.channels.rattler.IndexJson.from_package_archive",
-                return_value=_Idx(),
+                return_value=_stub_index(subdir="noarch", name="m"),
             ),
             patch("conda_server.api.channels._reindex_background"),
         ):

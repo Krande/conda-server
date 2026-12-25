@@ -27,6 +27,7 @@ from conda_server.api import channels as channels_api
 from conda_server.config import StorageSettings, reset_settings
 from conda_server.db import Base, dispose_engine, get_engine, get_sessionmaker
 from conda_server.indexer import IndexResult
+from conda_server.metrics import REINDEX_RUNS
 from conda_server.models import (
     ApiKey,
     AuditLog,
@@ -342,8 +343,11 @@ async def test_a_reindex_ends_quietly_when_its_channel_is_deleted(
         return IndexResult(channel="one", added=1, removed=0, updated=0)
 
     monkeypatch.setattr("conda_server.publish.reindex_channel", _reindex)
+    counters = [REINDEX_RUNS.labels(channel="one", result=r) for r in ("missing", "failure")]
+    before = [counter._value.get() for counter in counters]
     await channels_api._reindex_background("one")
     assert reported == []
+    assert [c._value.get() - b for c, b in zip(counters, before, strict=True)] == [1, 0]
     assert await _count(Package) == 0
 
 

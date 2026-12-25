@@ -679,6 +679,52 @@ async def test_preview_categorizes_closure(app, client, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("present", [False, True])
+@pytest.mark.parametrize("picks", [[".tar.bz2"], [".conda"], [".tar.bz2", ".conda"]])
+async def test_preview_lists_a_pick_in_the_format_picked(app, client, picks, present):
+    """The solver knows a build that has both formats as its .conda only."""
+    user = await _seed_user(role="admin")
+    ch = await _seed_channel("prev", owner=user)
+    if present:
+        async with get_sessionmaker()() as session:
+            pkg = Package(channel_id=ch.id, name="demo")
+            session.add(pkg)
+            await session.flush()
+            session.add(
+                PackageVersion(
+                    package_id=pkg.id,
+                    version="1.0",
+                    build="h0",
+                    subdir="linux-64",
+                    filename="demo-1.0-h0.conda",
+                )
+            )
+            await session.commit()
+
+    async def _solve(*args, **kwargs):
+        return [_stub_record("demo", "1.0", "h0", "linux-64", size=10)]
+
+    with patch("conda_server.api.channels.rattler.solve", side_effect=_solve):
+        resp = await client.post(
+            "/api/channels/prev/import/preview",
+            json={
+                "upstream_url": "https://up.example",
+                "packages": [
+                    {"subdir": "linux-64", "filename": f"demo-1.0-h0{suffix}"} for suffix in picks
+                ],
+            },
+            cookies={"session": make_session_cookie(user.subject)},
+        )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    sizes = {".conda": 10, ".tar.bz2": None}
+    assert [(p["filename"], p["size"]) for p in body["direct_requested"]] == [
+        (f"demo-1.0-h0{suffix}", sizes[suffix]) for suffix in picks
+    ]
+    assert body["transitive_new"] == body["transitive_satisfied_locally"] == []
+
+
+@pytest.mark.asyncio
 async def test_preview_surfaces_solver_error(app, client):
     user = await _seed_user(role="admin")
     await _seed_channel("solverr", owner=user)

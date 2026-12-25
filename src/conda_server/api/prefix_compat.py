@@ -32,10 +32,11 @@ from conda_server.db import SessionDep
 from conda_server.logging import get_logger
 from conda_server.models import Channel, User
 from conda_server.publish import (
+    ChannelGone,
     PackageExists,
-    channel_write_lock,
-    publish_uploads,
-    store_one_package,
+    StagedPackage,
+    publish_staged,
+    stage_one_package,
 )
 from conda_server.storage import get_storage
 
@@ -71,30 +72,33 @@ async def prefix_upload(
     upload_cfg = get_settings().upload
     storage = get_storage()
     entry: dict[str, Any] = {"filename": filename}
+
+    async def _record(published: list[StagedPackage]) -> None:
+        for item in published:
+            entry.update(item.outcome())
+            await record_uploads(session, user, channel, [entry])
+
     try:
-        placed = await store_one_package(
+        item = await stage_one_package(
             file,
             channel,
             storage,
             filename,
-            entry,
             max_file_bytes=upload_cfg.max_file_bytes,
             max_total_bytes=upload_cfg.max_total_bytes,
             replace=force,
             expected_sha256=file.headers.get("x-file-sha256"),
         )
-    except PackageExists as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
-        ) from exc
-
-    # Held through the commit, so a reindex cannot insert this row first.
-    async with channel_write_lock(session, channel.id):
-        await publish_uploads(session, storage, channel, [placed])
-        await record_uploads(session, user, channel, [entry])
-        await session.commit()
+    except (PackageExists, ValueError) as exc:
+        raise _refusal(exc) from exc
+    try:
+        await publish_staged(session, storage, channel, [item], before_commit=_record)
+    except ChannelGone as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    if isinstance(item.error, (PackageExists, ValueError)):
+        raise _refusal(item.error) from item.error
+    if item.error is not None:
+        raise item.error
 
     log.info(
         "upload.prefix_compat",
@@ -104,3 +108,13 @@ async def prefix_upload(
         user=user.email,
     )
     return {"channel": channel.name, **entry}
+
+
+def _refusal(exc: PackageExists | ValueError) -> HTTPException:
+    """The answer to an upload that is refused for what it contains."""
+    code = (
+        status.HTTP_409_CONFLICT
+        if isinstance(exc, PackageExists)
+        else status.HTTP_422_UNPROCESSABLE_ENTITY
+    )
+    return HTTPException(status_code=code, detail=str(exc))

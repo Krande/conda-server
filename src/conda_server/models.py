@@ -180,13 +180,9 @@ class Package(Base):
 class PackageVersion(Base):
     __tablename__ = "package_versions"
     __table_args__ = (
-        UniqueConstraint(
-            "package_id",
-            "version",
-            "build",
-            "subdir",
-            name="uq_packageversion_unique",
-        ),
+        # By file name, as storage and the index tell files apart: one build
+        # may be there both as .conda and as .tar.bz2.
+        UniqueConstraint("package_id", "subdir", "filename", name="uq_package_version_file"),
         # The about-metadata backfill's driving query is "versions in this
         # channel nobody has inspected yet". Without an index that walks
         # every row in the table on every batch and every progress count.
