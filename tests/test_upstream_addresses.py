@@ -17,9 +17,8 @@ import pytest_asyncio
 import zstandard
 from pydantic import ValidationError
 
+from conda_server import import_job, upstream_client
 from conda_server import storage as storage_module
-from conda_server import upstream_client
-from conda_server.api import channels as channels_api
 from conda_server.api import upstream as upstream_api
 from conda_server.config import Settings, UpstreamSettings, get_settings
 from conda_server.db import get_sessionmaker
@@ -483,7 +482,7 @@ async def test_refusal_is_the_same_whether_or_not_something_listens(app, client,
 
 async def test_refused_import_is_not_reported_as_a_failure(app, client, monkeypatch):
     reports = []
-    monkeypatch.setattr(channels_api, "report_exception", lambda *a, **kw: reports.append(a))
+    monkeypatch.setattr(import_job, "report_exception", lambda *a, **kw: reports.append(a))
     await _seed_channel("target", owner=await _seed_user("user"))
     await _import(client, "http://127.0.0.1:1/c")
     assert reports == []

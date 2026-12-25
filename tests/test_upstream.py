@@ -368,16 +368,16 @@ async def _await_import_jobs() -> None:
 
     The ``POST /import`` endpoint is asynchronous: it enqueues an
     ``ImportJob`` and kicks off ``_run_import_job`` via
-    ``asyncio.create_task`` (tracked in ``channels._RUNNING_IMPORTS``),
+    ``asyncio.create_task`` (tracked in ``channel_imports._RUNNING_IMPORTS``),
     returning ``202`` immediately. Tests drive that task to completion
     here — while any ``patch`` context is still active and, crucially,
     before the ``app`` fixture disposes the engine — then observe the
     results on the job row via the status endpoint.
     """
-    from conda_server.api import channels as channels_api
+    from conda_server.api import channel_imports
 
-    while channels_api._RUNNING_IMPORTS:
-        await asyncio.gather(*list(channels_api._RUNNING_IMPORTS))
+    while channel_imports._RUNNING_IMPORTS:
+        await asyncio.gather(*list(channel_imports._RUNNING_IMPORTS))
 
 
 @pytest.mark.asyncio
@@ -394,10 +394,10 @@ async def test_import_pulls_upstream_into_storage(app, client, stub_upstream, tm
     try:
         with (
             patch(
-                "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+                "conda_server.import_job.rattler.IndexJson.from_package_archive",
                 return_value=_stub_index("hdf5", "2.1.0", "h0_0"),
             ),
-            patch("conda_server.api.channels.run_reindex_by_name"),
+            patch("conda_server.import_job.run_reindex_by_name"),
         ):
             resp = await client.post(
                 "/api/channels/dest/import",
@@ -456,11 +456,11 @@ async def test_import_fails_the_job_when_its_reindex_fails(app, client, stub_ups
     try:
         with (
             patch(
-                "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+                "conda_server.import_job.rattler.IndexJson.from_package_archive",
                 return_value=_stub_index("hdf5", "2.1.0", "h0_0"),
             ),
             patch(
-                "conda_server.api.channels.run_reindex_by_name",
+                "conda_server.import_job.run_reindex_by_name",
                 side_effect=RuntimeError(reason),
             ),
         ):
@@ -538,7 +538,7 @@ async def test_import_rejects_metadata_mismatch(app, client, stub_upstream, tmp_
     storage_module.set_storage(store)
     try:
         with patch(
-            "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+            "conda_server.import_job.rattler.IndexJson.from_package_archive",
             return_value=_stub_index("evil", "2.1.0", "h0_0"),  # name mismatch
         ):
             resp = await client.post(
@@ -651,7 +651,7 @@ async def test_preview_categorizes_closure(app, client, tmp_path):
     async def fake_solve(*args, **kwargs):
         return closure
 
-    with patch("conda_server.api.channels.rattler.solve", side_effect=fake_solve):
+    with patch("conda_server.api.channel_imports.rattler.solve", side_effect=fake_solve):
         resp = await client.post(
             "/api/channels/prev/import/preview",
             json={
@@ -687,7 +687,7 @@ async def test_preview_surfaces_solver_error(app, client):
     async def boom(*args, **kwargs):
         raise RuntimeError("xtensor ==9.99 cannot be installed: no candidates")
 
-    with patch("conda_server.api.channels.rattler.solve", side_effect=boom):
+    with patch("conda_server.api.channel_imports.rattler.solve", side_effect=boom):
         resp = await client.post(
             "/api/channels/solverr/import/preview",
             json={

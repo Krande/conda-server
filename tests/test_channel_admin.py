@@ -230,7 +230,7 @@ async def test_upload_extracts_subdir_and_stores(app, client, tmp_path):
         files = [("files", ("xtensor-0.25.0-hf036a51_0.conda", body, "application/octet-stream"))]
         with (
             patch(
-                "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+                "conda_server.publish.rattler.IndexJson.from_package_archive",
                 return_value=_stub_index(
                     subdir="linux-64", name="xtensor", version="0.25.0", build="hf036a51_0"
                 ),
@@ -299,7 +299,7 @@ async def test_upload_multiple_files_in_one_request(app, client, tmp_path):
 
         with (
             patch(
-                "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+                "conda_server.publish.rattler.IndexJson.from_package_archive",
                 side_effect=fake_index,
             ),
             patch("conda_server.api.channels._reindex_background") as mocked_rx,
@@ -353,7 +353,7 @@ async def test_upload_partial_failure_still_stores_good_file(app, client, tmp_pa
 
         with (
             patch(
-                "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+                "conda_server.publish.rattler.IndexJson.from_package_archive",
                 side_effect=fake_index,
             ),
             patch("conda_server.api.channels._reindex_background") as mocked_rx,
@@ -392,7 +392,7 @@ async def test_upload_skips_reindex_when_all_fail(app, client, tmp_path):
         files = [("files", ("x-1.0-0.conda", b"NOPE", "application/octet-stream"))]
         with (
             patch(
-                "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+                "conda_server.publish.rattler.IndexJson.from_package_archive",
                 side_effect=RuntimeError("unreadable"),
             ),
             patch("conda_server.api.channels._reindex_background") as mocked_rx,
@@ -459,7 +459,7 @@ async def test_upload_rejects_bad_filename(app, client):
         "x-1.0-0.exe",
     ]:
         with patch(
-            "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+            "conda_server.publish.rattler.IndexJson.from_package_archive",
             return_value=_stub_index(),
         ):
             resp = await client.post(
@@ -707,7 +707,7 @@ async def test_upload_rejects_unknown_subdir_from_archive(app, client):
     await _seed_channel("up4")
     cookie = make_session_cookie(admin.subject)
     with patch(
-        "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+        "conda_server.publish.rattler.IndexJson.from_package_archive",
         return_value=_stub_index(subdir="solaris-sparc"),
     ):
         resp = await client.post(
@@ -757,7 +757,7 @@ async def test_reupload_republishes_the_record_for_the_new_bytes(app, client, tm
         for body in (first, second):
             with (
                 patch(
-                    "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+                    "conda_server.publish.rattler.IndexJson.from_package_archive",
                     return_value=_stub_index(
                         subdir="linux-64", name="demopkg", version="1.2.0", build="h1234567_1"
                     ),
@@ -819,7 +819,7 @@ async def test_upload_drops_the_shard_index_it_cannot_update(app, client, tmp_pa
         await store.put("sharded/linux-64/repodata_shards.msgpack.zst", b"stale-shard-index")
         with (
             patch(
-                "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+                "conda_server.publish.rattler.IndexJson.from_package_archive",
                 return_value=_stub_index(
                     subdir="linux-64", name="xtensor", version="0.25.0", build="hf036a51_0"
                 ),

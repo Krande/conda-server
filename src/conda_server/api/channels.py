@@ -3,14 +3,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as _dt
-import os
-import pathlib
-import tempfile
 from datetime import datetime
 from typing import Annotated, Any
 
-import httpx
-import rattler
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -25,6 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from conda_server import audit
+from conda_server.api import channel_imports
 from conda_server.auth import (
     AccessLevel,
     channel_access_level,
@@ -51,44 +47,34 @@ from conda_server.channel_storage import (
 )
 from conda_server.config import get_settings
 from conda_server.db import SessionDep, get_sessionmaker
-from conda_server.indexer import (
-    apply_about,
-)
 from conda_server.issue_report import report_exception
+from conda_server.jobs import _live_job
 from conda_server.logging import get_logger
-from conda_server.metrics import (
-    PACKAGE_DELETES,
-    UPLOAD_BYTES,
-    UPLOADS_TOTAL,
-)
-from conda_server.mirror_listing import parse_conda_filename
+from conda_server.metrics import PACKAGE_DELETES
 from conda_server.models import (
     Channel,
     ChannelMember,
     ChannelStorageWipe,
-    ImportJob,
     MaintenanceJob,
     Package,
     PackageVersion,
     User,
 )
-from conda_server.package_about import read_package_about
 from conda_server.publish import (
-    UPLOAD_CHUNK,
+    MAX_STAGED_MEMORY,
     VALID_SUBDIRS,
+    ChannelGone,
     PackageExists,
-    StoredPackage,
+    StagedPackage,
     channel_is_gone,
     channel_write_lock,
-    package_name_str,
-    publish_uploads,
+    publish_staged,
     remove_records,
+    require_channel,
     run_reindex_by_name,
-    store_one_package,
+    stage_one_package,
 )
 from conda_server.storage import get_storage
-from conda_server.upstream_client import get_upstream_client
-from conda_server.upstream_repodata import UpstreamRepodata
 
 router = APIRouter(prefix="/channels", tags=["channels"])
 log = get_logger(__name__)
@@ -276,7 +262,10 @@ async def delete_channel(
     # wipe is recorded in the same transaction: until it has finished, in
     # this process or a later one, no new channel can use the prefix.
     wipe = ChannelStorageWipe(channel_name=channel.name, storage_prefix=channel.storage_prefix)
-    async with storage_prefix_lock(session):
+    # The write lock lets an upload that is being published finish, so the
+    # wipe finds what it stored; a later one sees that the channel is gone.
+    # Always taken before the prefix lock, never while holding it.
+    async with channel_write_lock(session, channel.id), storage_prefix_lock(session):
         await session.delete(channel)
         session.add(wipe)
         await audit.record(session, user, "channel.delete", channel_name=wipe.channel_name)
@@ -557,45 +546,61 @@ async def upload_packages(
 
     storage = get_storage()
     results: list[dict[str, Any]] = []
-    stored: list[StoredPackage] = []
+    # Staged and not published yet, each with its entry in ``results``.
+    pending: list[tuple[StagedPackage, dict[str, Any]]] = []
     running_total = 0
 
-    for upload in files:
-        filename = (upload.filename or "").strip()
-        entry: dict[str, Any] = {"filename": filename}
-        try:
-            remaining_total = upload_cfg.max_total_bytes - running_total
-            placed = await store_one_package(
-                upload,
-                channel,
-                storage,
-                filename,
-                entry,
-                max_file_bytes=upload_cfg.max_file_bytes,
-                max_total_bytes=remaining_total,
-            )
-            running_total += placed.size
-            stored.append(placed)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            # ValueError and PackageExists are the caller's problem (a bad
-            # archive, a name clash) and answered in the response; anything
-            # else is ours.
-            if not isinstance(exc, (ValueError, PackageExists)):
-                report_exception(exc, kind="upload", where="package upload")
-            entry.setdefault("status", "error")
-            entry["error"] = str(exc)
-        results.append(entry)
+    def _failed(entry: dict[str, Any], exc: Exception) -> None:
+        # ValueError and PackageExists are the caller's problem (a bad
+        # archive, a name clash) and answered in the response; anything
+        # else is ours.
+        if not isinstance(exc, (ValueError, PackageExists)):
+            report_exception(exc, kind="upload", where="package upload")
+        entry["status"] = "error"
+        entry["error"] = str(exc)
 
-    # Held through the commit: a reindex that ran between publishing and
-    # committing would insert these rows itself, and this commit would
-    # then fail on them.
-    async with channel_write_lock(session, channel.id):
-        if stored:
-            await publish_uploads(session, storage, channel, stored)
-        await record_uploads(session, user, channel, results)
-        await session.commit()
+    async def _publish_pending() -> None:
+        async def _record(_published: list[StagedPackage]) -> None:
+            for item, entry in pending:
+                if item.error is None:
+                    entry.update(item.outcome())
+                else:
+                    _failed(entry, item.error)
+            await record_uploads(session, user, channel, [entry for _, entry in pending])
+
+        await publish_staged(
+            session, storage, channel, [item for item, _ in pending], before_commit=_record
+        )
+        pending.clear()
+
+    try:
+        for upload in files:
+            filename = (upload.filename or "").strip()
+            entry: dict[str, Any] = {"filename": filename}
+            results.append(entry)
+            try:
+                item = await stage_one_package(
+                    upload,
+                    channel,
+                    storage,
+                    filename,
+                    max_file_bytes=upload_cfg.max_file_bytes,
+                    max_total_bytes=upload_cfg.max_total_bytes - running_total,
+                )
+            except Exception as exc:
+                _failed(entry, exc)
+                continue
+            running_total += item.package.size
+            pending.append((item, entry))
+            if sum(staged.memory for staged, _ in pending) >= MAX_STAGED_MEMORY:
+                await _publish_pending()
+        if pending:
+            await _publish_pending()
+    except ChannelGone as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    finally:
+        for item, _ in pending:
+            await item.staged.abort()
 
     log.info(
         "upload.batch",
@@ -631,792 +636,7 @@ async def record_uploads(
             )
 
 
-class ImportItem(BaseModel):
-    subdir: str = Field(..., max_length=32)
-    filename: str = Field(..., max_length=512)
-
-
-class ImportRequest(BaseModel):
-    upstream_url: str = Field(..., max_length=512, pattern=r"^https?://")
-    # Cap is sized for full transitive closures (ada-py + scipy stack
-    # easily clears 200 entries), not the user's initial pick.
-    packages: list[ImportItem] = Field(..., min_length=1, max_length=2000)
-    # Extra subdirs to load into the solver. Required when the operator
-    # picks a noarch package whose deps are platform-specific (e.g.
-    # noarch ada-py depending on h5py): the UI presents a toggle group
-    # so the operator picks which platforms' transitive deps to import.
-    # Empty list = "deps are resolvable from the picked packages' own
-    # subdirs only" (true for purely platform-specific picks).
-    target_platforms: list[str] = Field(default_factory=list, max_length=10)
-
-
-class PreviewItem(BaseModel):
-    name: str
-    version: str
-    build: str
-    subdir: str
-    filename: str
-    size: int | None
-    depends: list[str]
-
-
-class PreviewResult(BaseModel):
-    upstream_url: str
-    direct_requested: list[PreviewItem]
-    transitive_new: list[PreviewItem]
-    transitive_satisfied_locally: list[PreviewItem]
-    total_new_bytes: int
-
-
-# Permissive virtual-package shims keyed by target subdir. The pod can't
-# detect virtuals for the requesting client's machine, but every modern
-# conda-forge build pins __glibc / __osx / __win at a floor we can
-# satisfy with a high enough version. False positives are acceptable
-# here — the operator decides whether to import, then conda/pixi
-# re-solves on the install side with real virtuals.
-_VIRTUAL_PACKAGE_FAKES: dict[str, list[tuple[str, str, str]]] = {
-    "linux-64": [
-        ("__archspec", "1", "x86_64"),
-        ("__linux", "6.0", "0"),
-        ("__unix", "0", "0"),
-        ("__glibc", "2.99", "0"),
-    ],
-    "linux-aarch64": [
-        ("__archspec", "1", "aarch64"),
-        ("__linux", "6.0", "0"),
-        ("__unix", "0", "0"),
-        ("__glibc", "2.99", "0"),
-    ],
-    "linux-ppc64le": [
-        ("__archspec", "1", "ppc64le"),
-        ("__linux", "6.0", "0"),
-        ("__unix", "0", "0"),
-        ("__glibc", "2.99", "0"),
-    ],
-    "osx-64": [
-        ("__archspec", "1", "x86_64"),
-        ("__osx", "14.0", "0"),
-        ("__unix", "0", "0"),
-    ],
-    "osx-arm64": [
-        ("__archspec", "1", "arm64"),
-        ("__osx", "14.0", "0"),
-        ("__unix", "0", "0"),
-    ],
-    "win-64": [
-        ("__archspec", "1", "x86_64"),
-        ("__win", "0", "0"),
-    ],
-}
-
-
-def _virtual_packages_for(subdirs: set[str]) -> list[rattler.GenericVirtualPackage]:
-    """Pick a virtual-package set covering every subdir in the request."""
-    out: list[rattler.GenericVirtualPackage] = []
-    seen: set[tuple[str, str, str]] = set()
-    for subdir in subdirs:
-        for triple in _VIRTUAL_PACKAGE_FAKES.get(subdir, []):
-            if triple in seen:
-                continue
-            seen.add(triple)
-            name, version, build = triple
-            out.append(
-                rattler.GenericVirtualPackage(
-                    rattler.PackageName(name),
-                    rattler.Version(version),
-                    build,
-                )
-            )
-    return out
-
-
-# rattler.solve wants a Gateway. The upstream's repodata comes from an
-# UpstreamRepodata source, which the gateway doesn't cache, so this one stays
-# empty; its directory is under the temp directory so TMPDIR moves it.
-_GATEWAY: rattler.Gateway | None = None
-_GATEWAY_CACHE_DIR = pathlib.Path(tempfile.gettempdir()) / "rattler-cache"
-
-
-def _get_solver_gateway() -> rattler.Gateway:
-    global _GATEWAY
-    if _GATEWAY is None:
-        _GATEWAY_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        _GATEWAY = rattler.Gateway(cache_dir=_GATEWAY_CACHE_DIR)
-    return _GATEWAY
-
-
-@router.post("/{name}/import/preview", response_model=PreviewResult)
-async def import_preview(
-    name: str,
-    payload: ImportRequest,
-    session: SessionDep,
-    user: Annotated[User, Depends(current_user)],
-    channel: Annotated[Channel, Depends(require_channel_writer)],
-) -> PreviewResult:
-    """Resolve the dependency closure for an import request without persisting.
-
-    Builds an exact-pin MatchSpec for each requested ``(name, version,
-    build)`` (parsed from the filename), then runs ``rattler.solve``
-    against the upstream channel. The resulting ``RepoDataRecord`` set
-    is the full transitive closure including dependencies the operator
-    didn't pick. Each record is then categorised against the target
-    channel's existing rows:
-
-    - ``direct_requested``: the files the operator picked.
-    - ``transitive_new``: deps that aren't in this channel yet — the
-      ones an "Import all" would actually fetch.
-    - ``transitive_satisfied_locally``: deps already present.
-
-    Mirror channels are rejected for the same reason as ``import``.
-
-    Network egress: the upstream's repodata is fetched through
-    ``UpstreamRepodata``, which refuses non-public addresses. It is kept for
-    the solves of this request and dropped afterwards.
-    """
-    _ = name, user
-    if channel.mirror_url:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="cannot import into a mirror channel",
-        )
-
-    upstream_url = payload.upstream_url.rstrip("/")
-
-    # Each item becomes (spec_str, pick_subdir). We need pick_subdir per
-    # entry so noarch picks fan out across target_platforms while a
-    # linux-64 pick stays scoped to linux.
-    spec_jobs: list[tuple[str, str]] = []
-    for item in payload.packages:
-        if item.subdir not in VALID_SUBDIRS:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"invalid subdir {item.subdir!r}",
-            )
-        parsed = parse_conda_filename(item.filename)
-        if parsed is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"unparseable filename {item.filename!r}",
-            )
-        spec_name, spec_version, spec_build = parsed
-        # MatchSpec exact-triple form is space-separated. Using "=="
-        # for the version pin leaves a leading "=" attached to the
-        # build string, which rattler rejects as an invalid character.
-        spec_jobs.append((f"{spec_name} =={spec_version} {spec_build}", item.subdir))
-
-    for plat in payload.target_platforms:
-        if plat not in VALID_SUBDIRS:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"invalid target platform {plat!r}",
-            )
-
-    try:
-        gateway = _get_solver_gateway()
-    except OSError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"can't create rattler cache dir: {exc}",
-        ) from exc
-
-    # Solve once per (spec, target_subdir). Calling rattler.solve with
-    # multiple host platforms in one shot picks ONE platform's worth of
-    # deps (constrained by virtual packages) — for noarch picks that
-    # produced a non-deterministic mix of linux + win deps. We instead
-    # iterate explicitly: for a noarch pick, run the solve once per
-    # target platform so the union covers every requested platform's
-    # full closure.
-    records: list[Any] = []
-    seen: set[tuple[str, str]] = set()
-    with UpstreamRepodata(upstream_url) as source:
-        for spec, pick_subdir in spec_jobs:
-            if pick_subdir == "noarch":
-                target_subdirs = list(payload.target_platforms) or ["linux-64"]
-            else:
-                target_subdirs = [pick_subdir]
-
-            for target_subdir in target_subdirs:
-                solve_subdirs = {target_subdir, "noarch"}
-                virtuals = _virtual_packages_for({target_subdir})
-                try:
-                    batch = await rattler.solve(
-                        sources=[source],
-                        specs=[spec],
-                        gateway=gateway,
-                        platforms=sorted(solve_subdirs),
-                        virtual_packages=virtuals,
-                        timeout=_dt.timedelta(seconds=60),
-                    )
-                except Exception as exc:
-                    if source.refused is not None:
-                        raise source.refused from exc
-                    # rattler raises a SolverError with a structured "no
-                    # candidates" message — surface it verbatim, prefixed
-                    # with the failing spec + platform so the UI can
-                    # pinpoint which pick broke.
-                    raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                        detail=(f"solve failed for {spec!r} on {target_subdir}: {exc}"),
-                    ) from exc
-                for r in batch:
-                    key = (r.subdir, r.file_name)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    records.append(r)
-
-    direct_set = {(p.subdir, p.filename) for p in payload.packages}
-    existing_result = await session.execute(
-        select(PackageVersion.subdir, PackageVersion.filename)
-        .join(Package, Package.id == PackageVersion.package_id)
-        .where(Package.channel_id == channel.id)
-    )
-    existing = {(s, f) for s, f in existing_result}
-
-    direct: list[PreviewItem] = []
-    transitive_new: list[PreviewItem] = []
-    transitive_existing: list[PreviewItem] = []
-    total_new_bytes = 0
-
-    for r in records:
-        item = PreviewItem(
-            name=package_name_str(r.name),
-            version=str(r.version),
-            build=r.build,
-            subdir=r.subdir,
-            filename=r.file_name,
-            size=r.size,
-            depends=list(r.depends or []),
-        )
-        key = (r.subdir, r.file_name)
-        if key in direct_set:
-            direct.append(item)
-        elif key in existing:
-            transitive_existing.append(item)
-        else:
-            transitive_new.append(item)
-            if r.size:
-                total_new_bytes += r.size
-
-    return PreviewResult(
-        upstream_url=upstream_url,
-        direct_requested=direct,
-        transitive_new=transitive_new,
-        transitive_satisfied_locally=transitive_existing,
-        total_new_bytes=total_new_bytes,
-    )
-
-
-# How many upstream packages we fetch concurrently per import job.
-# Tuned for a modest single-node deployment: bounded enough that one big import
-# doesn't saturate egress + connection pools, parallel enough that an
-# 880 MB / ~50-file conda-forge dep closure finishes in tens of seconds
-# instead of minutes. Bump if upstream + storage tier can take it.
-_IMPORT_CONCURRENCY = 4
-
-
-# Track in-flight import-runner tasks so they're not garbage-collected
-# before the runner finishes. asyncio.create_task only holds a weak ref
-# from the outside, and a task that nothing strong-refs can be cancelled
-# unexpectedly. This set is purely about lifetime; the runner self-
-# removes its entry on completion.
-_RUNNING_IMPORTS: set[asyncio.Task[None]] = set()
-
-
-class ImportJobOut(BaseModel):
-    id: int
-    channel: str
-    upstream_url: str
-    status: str
-    total_count: int
-    completed_count: int
-    failed_count: int
-    written_bytes: int
-    current_filename: str | None
-    error: str | None
-    results: list[dict[str, Any]]
-    created_at: datetime
-    finished_at: datetime | None
-
-
-def _job_to_out(job: ImportJob, channel_name: str) -> ImportJobOut:
-    return ImportJobOut(
-        id=job.id,
-        channel=channel_name,
-        upstream_url=job.upstream_url,
-        status=job.status,
-        total_count=job.total_count,
-        completed_count=job.completed_count,
-        failed_count=job.failed_count,
-        written_bytes=job.written_bytes,
-        current_filename=job.current_filename,
-        error=job.error,
-        results=list(job.results or []),
-        created_at=job.created_at,
-        finished_at=job.finished_at,
-    )
-
-
-@router.post("/{name}/import", status_code=status.HTTP_202_ACCEPTED)
-async def import_packages(
-    name: str,
-    payload: ImportRequest,
-    session: SessionDep,
-    user: Annotated[User, Depends(current_user)],
-    channel: Annotated[Channel, Depends(require_channel_writer)],
-) -> dict[str, Any]:
-    """Enqueue an import-from-upstream job and return its id.
-
-    The HTTP request returns immediately with the new ``ImportJob`` row
-    in ``pending`` state; the actual fetch + validate + store work runs
-    in a background task that updates ``completed_count`` /
-    ``written_bytes`` / ``results`` as it goes. Clients poll
-    ``GET /channels/{name}/import/jobs/{id}`` until ``status`` is
-    terminal (``completed`` or ``failed``).
-
-    Mirror channels are rejected — an open mirror already proxies
-    everything, importing on top wouldn't make sense.
-    """
-    _ = name
-    if channel.mirror_url:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="cannot import into a mirror channel",
-        )
-
-    upstream_url = payload.upstream_url.rstrip("/")
-
-    job = ImportJob(
-        channel_id=channel.id,
-        user_id=user.id,
-        upstream_url=upstream_url,
-        status="pending",
-        total_count=len(payload.packages),
-        results=[],
-    )
-    session.add(job)
-    await session.commit()
-    await session.refresh(job)
-
-    # Pre-create Package rows for every distinct name in the payload.
-    # The parallel runner inserts PackageVersion rows but never touches
-    # the Package table — keeps us off the (channel_id, name) unique
-    # constraint when two parallel workers would otherwise race.
-    distinct_names: set[str] = set()
-    for item in payload.packages:
-        parsed = parse_conda_filename(item.filename)
-        if parsed is not None:
-            distinct_names.add(parsed[0])
-    for pkg_name in distinct_names:
-        await _get_or_create_package_row(session, channel.id, pkg_name)
-    await session.commit()
-
-    items = [(it.subdir, it.filename) for it in payload.packages]
-    task = asyncio.create_task(
-        _run_import_job(
-            job_id=job.id,
-            channel_id=channel.id,
-            channel_name=channel.name,
-            user_email=user.email,
-            upstream_url=upstream_url,
-            items=items,
-        )
-    )
-    _RUNNING_IMPORTS.add(task)
-    task.add_done_callback(_RUNNING_IMPORTS.discard)
-
-    log.info(
-        "import.job_enqueued",
-        job_id=job.id,
-        channel=channel.name,
-        upstream=upstream_url,
-        count=len(items),
-        user=user.email,
-    )
-    return {
-        "job_id": job.id,
-        "channel": channel.name,
-        "upstream_url": upstream_url,
-        "status_url": f"/api/channels/{channel.name}/import/jobs/{job.id}",
-    }
-
-
-@router.get(
-    "/{name}/import/jobs/{job_id}",
-    response_model=ImportJobOut,
-)
-async def get_import_job(
-    name: str,
-    job_id: int,
-    session: SessionDep,
-    channel: Annotated[Channel, Depends(require_channel_writer)],
-) -> ImportJobOut:
-    """Progress + final results for an import job. Polled by the UI."""
-    _ = name
-    result = await session.execute(
-        select(ImportJob).where(
-            ImportJob.id == job_id,
-            ImportJob.channel_id == channel.id,
-        )
-    )
-    job = result.scalar_one_or_none()
-    if job is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="import job not found",
-        )
-    return _job_to_out(job, channel.name)
-
-
-async def _live_job[Job: (ImportJob, MaintenanceJob)](
-    session: AsyncSession, model: type[Job], job_id: int, channel_name: str
-) -> Job | None:
-    """The job's row, or ``None`` once it has gone with its channel.
-
-    The id alone is not enough: SQLite gives the ids of deleted rows to
-    later ones, so it may by now be the job of another channel.
-    """
-    job: Job | None = await session.scalar(
-        select(model)
-        .join(Channel, Channel.id == model.channel_id)
-        .where(model.id == job_id, Channel.name == channel_name)
-    )
-    return job
-
-
-async def _run_import_job(
-    *,
-    job_id: int,
-    channel_id: int,
-    channel_name: str,
-    user_email: str | None,
-    upstream_url: str,
-    items: list[tuple[str, str]],
-) -> None:
-    """Background runner for a single import job.
-
-    Owns its own sessions (the request that created the job is long
-    gone). Downloads up to ``_IMPORT_CONCURRENCY`` files in parallel,
-    each in its own AsyncSession (SQLAlchemy AsyncSession isn't safe
-    to share across coroutines). Updates the job row periodically.
-    """
-    sm = get_sessionmaker()
-    upload_cfg = get_settings().upload
-    storage = get_storage()
-    client = get_upstream_client()
-
-    # Mark the job running. A separate session — committed quickly so
-    # the GET status endpoint can pick it up.
-    async with sm() as s:
-        job = await _live_job(s, ImportJob, job_id, channel_name)
-        if job is None:
-            log.warning("import.job_missing", job_id=job_id)
-            return
-        job.status = "running"
-        await s.commit()
-
-    sem = asyncio.Semaphore(_IMPORT_CONCURRENCY)
-    progress_lock = asyncio.Lock()  # serialise writes to the job row.
-
-    async def _record_progress(
-        *,
-        entry: dict[str, Any],
-        ok: bool,
-        written: int,
-    ) -> None:
-        async with progress_lock, sm() as s:
-            j = await _live_job(s, ImportJob, job_id, channel_name)
-            if j is None:
-                return
-            j.results = [*list(j.results or []), entry]
-            if ok:
-                j.completed_count += 1
-                j.written_bytes += written
-            else:
-                j.failed_count += 1
-            # Most recent filename touched — useful as a "now fetching X" hint.
-            j.current_filename = entry.get("filename")
-            await s.commit()
-
-    async def _process(item: tuple[str, str]) -> None:
-        subdir, filename = item
-        entry: dict[str, Any] = {"filename": filename, "subdir": subdir}
-        async with sem:
-            try:
-                async with sm() as s:
-                    chan = await s.get(Channel, channel_id)
-                    if chan is None or chan.name != channel_name:
-                        raise RuntimeError("channel disappeared")
-                    written = await _import_one_package(
-                        client=client,
-                        upstream_url=upstream_url,
-                        channel=chan,
-                        storage=storage,
-                        session=s,
-                        subdir=subdir,
-                        filename=filename,
-                        entry=entry,
-                        max_file_bytes=upload_cfg.max_file_bytes,
-                        # Per-file cap only — aggregate is enforced via job
-                        # quota at preview time. Pass the per-file cap as
-                        # the per-call max_total too, since each call has
-                        # its own session and we don't track running totals
-                        # across the parallel workers.
-                        max_total_bytes=upload_cfg.max_file_bytes,
-                    )
-                    if user_email:
-                        # Re-fetch the actor so audit.record has a User row
-                        # bound to this session.
-                        actor_q = await s.execute(select(User).where(User.email == user_email))
-                        actor = actor_q.scalar_one_or_none()
-                        if actor is not None:
-                            await audit.record(
-                                s,
-                                actor,
-                                "package.import",
-                                channel_name=channel_name,
-                                target=filename,
-                                meta={
-                                    "subdir": subdir,
-                                    "size": written,
-                                    "upstream": upstream_url,
-                                    "job_id": job_id,
-                                },
-                            )
-                    # The channel may have gone during the download, and
-                    # its id to a new one.
-                    if await _live_job(s, ImportJob, job_id, channel_name) is None:
-                        raise RuntimeError("channel disappeared")
-                    await s.commit()
-                await _record_progress(entry=entry, ok=True, written=written)
-            except Exception as exc:
-                if await channel_is_gone(channel_name):
-                    return
-                # ValueError is a refused or unreachable upstream file,
-                # reported in the job's results; anything else is ours.
-                if not isinstance(exc, ValueError):
-                    report_exception(exc, kind="import", where="import package")
-                entry.setdefault("status", "error")
-                entry["error"] = str(exc)
-                await _record_progress(entry=entry, ok=False, written=0)
-
-    try:
-        await asyncio.gather(*(_process(it) for it in items))
-        # Reindex once at the end — the workers added rows in parallel
-        # and we only want one repodata regen per job. Until it succeeds
-        # the imported packages are stored but not listed, so a failure
-        # here fails the job rather than reporting it completed.
-        try:
-            await run_reindex_by_name(channel_name, get_storage())
-        except Exception as exc:
-            raise _ImportReindexFailed(
-                f"packages stored but reindex failed: {exc}; run reindex"
-            ) from exc
-        async with sm() as s:
-            j = await _live_job(s, ImportJob, job_id, channel_name)
-            if j is not None:
-                # Partial success is still "completed"; callers inspect
-                # failed_count and per-item results to see what broke.
-                j.status = "completed"
-                j.finished_at = _dt.datetime.now(_dt.UTC)
-                await s.commit()
-        log.info(
-            "import.job_completed",
-            job_id=job_id,
-            channel=channel_name,
-            completed=len(items),
-        )
-    except Exception as exc:
-        if await channel_is_gone(channel_name):
-            log.info("import.channel_deleted", job_id=job_id, channel=channel_name)
-            return
-        report_exception(exc, kind="import", where="import job")
-        log.exception(
-            "import.job_failed",
-            job_id=job_id,
-            channel=channel_name,
-        )
-        async with sm() as s:
-            j = await _live_job(s, ImportJob, job_id, channel_name)
-            if j is not None:
-                j.status = "failed"
-                j.error = str(exc)[:_JOB_ERROR_MAX]
-                j.finished_at = _dt.datetime.now(_dt.UTC)
-                await s.commit()
-
-
-#: Length of ``ImportJob.error``.
-_JOB_ERROR_MAX = 2048
-
-
-class _ImportReindexFailed(Exception):
-    """The import's packages were stored, but the closing reindex failed."""
-
-
-async def _import_one_package(
-    *,
-    client: httpx.AsyncClient,
-    upstream_url: str,
-    channel: Channel,
-    storage,
-    session,
-    subdir: str,
-    filename: str,
-    entry: dict[str, Any],
-    max_file_bytes: int,
-    max_total_bytes: int,
-) -> int:
-    """Pull one .conda from upstream and persist it. Returns bytes written.
-
-    Side-effects: writes the object to storage, inserts/updates the
-    Package + PackageVersion rows in the open session. The session is
-    committed by the caller after iterating the batch.
-    """
-    if subdir not in VALID_SUBDIRS:
-        raise ValueError(f"invalid subdir {subdir!r}")
-    if "/" in filename or ".." in filename or not filename:
-        raise ValueError("invalid filename")
-    if not filename.endswith((".conda", ".tar.bz2")):
-        raise ValueError("unsupported format (expected .conda or .tar.bz2)")
-    if parse_conda_filename(filename) is None:
-        raise ValueError("filename must be <name>-<version>-<build>.<conda|tar.bz2>")
-
-    key = f"{channel.storage_prefix.strip('/')}/{subdir}/{filename}"
-    existing_meta = await storage.head(key)
-    if existing_meta is not None:
-        raise ValueError("already present in this channel")
-
-    upstream_object_url = f"{upstream_url}/{subdir}/{filename}"
-
-    suffix = ".conda" if filename.endswith(".conda") else ".tar.bz2"
-    fd, tmp_path = tempfile.mkstemp(suffix=suffix)
-    try:
-        spooled = 0
-        try:
-            async with client.stream("GET", upstream_object_url) as resp:
-                if resp.status_code == 404:
-                    raise ValueError("upstream returned 404")
-                if resp.status_code >= 400:
-                    raise ValueError(f"upstream returned {resp.status_code}")
-                with os.fdopen(fd, "wb") as tmp:
-                    async for chunk in resp.aiter_bytes(UPLOAD_CHUNK):
-                        spooled += len(chunk)
-                        if spooled > max_file_bytes:
-                            raise ValueError(
-                                f"file exceeds {max_file_bytes // (1024 * 1024)} MiB limit"
-                            )
-                        if spooled > max_total_bytes:
-                            raise ValueError("request exceeds aggregate upload limit")
-                        tmp.write(chunk)
-        except httpx.HTTPError as exc:
-            raise ValueError(f"upstream fetch failed: {exc}") from exc
-
-        try:
-            index = rattler.IndexJson.from_package_archive(tmp_path)
-        except Exception as exc:
-            raise ValueError(f"cannot parse archive: {exc}") from exc
-
-        # Validate the archive's metadata matches what the operator
-        # asked for — protects against typo'd or malicious filenames.
-        archive_subdir = index.subdir
-        if archive_subdir != subdir:
-            raise ValueError(f"archive declares subdir={archive_subdir!r}, expected {subdir!r}")
-        parsed = parse_conda_filename(filename)
-        assert parsed is not None  # validated above
-        fn_name, fn_version, fn_build = parsed
-        archive_name = package_name_str(index.name)
-        if archive_name.lower() != fn_name.lower():
-            raise ValueError(f"archive name={archive_name!r} disagrees with filename {fn_name!r}")
-        if str(index.version) != fn_version:
-            raise ValueError(
-                f"archive version={str(index.version)!r} disagrees with filename {fn_version!r}"
-            )
-        if index.build != fn_build:
-            raise ValueError(f"archive build={index.build!r} disagrees with filename {fn_build!r}")
-
-        size = os.path.getsize(tmp_path)
-
-        async def _chunks():
-            with open(tmp_path, "rb") as f:
-                while True:
-                    c = f.read(UPLOAD_CHUNK)
-                    if not c:
-                        break
-                    yield c
-
-        content_type = "application/x-conda" if filename.endswith(".conda") else "application/x-tar"
-        written = await storage.put_stream(
-            key,
-            _chunks(),
-            content_type=content_type,
-            content_disposition=f'attachment; filename="{filename}"',
-            expected_size=spooled,
-        )
-
-        # Create rows inline so imported_from lands. The background
-        # reindex will find these rows existing and update other fields
-        # (sha/size from rattler-built repodata) without touching
-        # imported_from — it's not in `_apply_version`'s field list.
-        pkg = await _get_or_create_package_row(session, channel.id, fn_name)
-        await session.flush()
-        ts = int(index.timestamp.timestamp() * 1000) if getattr(index, "timestamp", None) else None
-        version_row = PackageVersion(
-            package_id=pkg.id,
-            version=fn_version,
-            build=fn_build,
-            build_number=int(getattr(index, "build_number", 0) or 0),
-            subdir=subdir,
-            filename=filename,
-            size=size,
-            depends=list(getattr(index, "depends", []) or []),
-            constrains=list(getattr(index, "constrains", []) or []),
-            package_timestamp=(
-                datetime.fromtimestamp(ts / 1000, tz=_dt.UTC) if ts is not None else None
-            ),
-            info={"name": fn_name, "version": fn_version, "build": fn_build},
-            imported_from=upstream_object_url,
-        )
-        # The archive is already spooled locally for the index.json read,
-        # so pulling info/about.json out of it costs one more seek into
-        # the same file — no second fetch, no storage round-trip. Stamping
-        # about_fetched_at here is also what stops the background reindex
-        # from re-downloading the artifact: this row has no sha256 yet, so
-        # the reindex will see it as "changed", and the stamp is how
-        # _should_recapture_about tells that apart from replaced bytes.
-        apply_about(version_row, read_package_about(tmp_path))
-        session.add(version_row)
-
-        UPLOADS_TOTAL.labels(channel=channel.name, subdir=subdir).inc()
-        UPLOAD_BYTES.labels(channel=channel.name).inc(written)
-
-        entry.update(
-            {
-                "status": "stored",
-                "size": written,
-                "name": fn_name,
-                "version": fn_version,
-                "build": fn_build,
-                "imported_from": upstream_object_url,
-            }
-        )
-        return written
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_path)
-
-
-async def _get_or_create_package_row(session, channel_id: int, name: str) -> Package:
-    """Mirror of indexer._get_or_create_package, scoped here to avoid an
-    import cycle. Idempotent."""
-    result = await session.execute(
-        select(Package).where(Package.channel_id == channel_id, Package.name == name)
-    )
-    pkg = result.scalar_one_or_none()
-    if pkg is None:
-        pkg = Package(channel_id=channel_id, name=name)
-        session.add(pkg)
-        await session.flush()
-    return pkg
+router.include_router(channel_imports.router)
 
 
 @router.delete(
@@ -1471,6 +691,10 @@ async def delete_package(
     prefix = channel.storage_prefix.strip("/")
     key = f"{prefix}/{subdir}/{filename}"
     async with channel_write_lock(session, channel.id):
+        try:
+            await require_channel(session, channel)
+        except ChannelGone as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         # The record goes first: an index entry for a file that is gone
         # breaks installs, while a file nothing lists is harmless.
         await remove_records(storage, prefix, subdir, [filename])
@@ -1706,7 +930,7 @@ async def _run_about_backfill(*, job_id: int, channel_id: int, channel_name: str
         async with sm() as session:
             channel = await session.get(Channel, channel_id)
             if channel is None or channel.name != channel_name:
-                raise RuntimeError("channel disappeared")
+                raise ChannelGone(f"channel {channel_name!r} was deleted")
 
             async def _on_progress(stats: BackfillStats) -> None:
                 # Separate session: the batch runner owns `session` and
@@ -1776,8 +1000,5 @@ async def _reindex_background(channel_name: str, verify: bool = False) -> None:
     try:
         await run_reindex_by_name(channel_name, get_storage(), verify=verify)
     except Exception as exc:
-        if await channel_is_gone(channel_name):
-            log.info("reindex.channel_deleted", channel=channel_name)
-            return
         report_exception(exc, kind="reindex", where="reindex")
         log.exception("reindex.failed", channel=channel_name, error=str(exc))
