@@ -175,7 +175,9 @@ commands for this server.
 ## Running your own instance
 
 ```bash
-docker run -p 8000:8000 ghcr.io/krande/conda-server:latest
+docker run -p 8000:8000 \
+  -e CONDA_SERVER_AUTH__SESSION_SECRET="$(openssl rand -hex 32)" \
+  ghcr.io/krande/conda-server:latest
 ```
 
 One image serves the API, the channels and the web interface; a Helm chart is
