@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/Button";
 import { Card, CardBody } from "@/components/ui/Card";
 import { Input } from "@/components/ui/Input";
 import { InstallInstructions } from "@/components/InstallInstructions";
 import { useChannels, useRecentUploads, useSearch } from "@/lib/queries";
+import { useDebounced } from "@/lib/useDebounced";
 import type { RecentUpload } from "@/lib/api";
 
 const MIN_QUERY = 2;
@@ -29,20 +30,6 @@ function relativeUploadTime(iso: string | null, now: number): string {
   return new Date(then).toLocaleDateString();
 }
 
-/**
- * Lightweight debounce — just a setTimeout dance to avoid hammering
- * /api/search on every keystroke. 200 ms feels responsive without
- * spamming the backend during fast typing.
- */
-function useDebounced<T>(value: T, delayMs = 200): T {
-  const [debounced, setDebounced] = useState(value);
-  useEffect(() => {
-    const h = setTimeout(() => setDebounced(value), delayMs);
-    return () => clearTimeout(h);
-  }, [value, delayMs]);
-  return debounced;
-}
-
 export default function Home() {
   const { data: channels } = useChannels();
   const channelCount = channels?.length ?? 0;
@@ -53,6 +40,7 @@ export default function Home() {
   const recentQ = useRecentUploads(5);
 
   const [q, setQ] = useState("");
+  // 200 ms feels responsive without spamming /api/search during fast typing.
   const debouncedQ = useDebounced(q, 200);
   const searchQ = useSearch(debouncedQ);
   const hasQuery = debouncedQ.trim().length >= MIN_QUERY;
