@@ -1,8 +1,9 @@
 """Mirror / proxy fetch helpers.
 
 When a Channel has ``mirror_url`` set, requests for files not present in
-local storage are resolved against the upstream channel. Packages are cached
-forever (content-addressed by filename). Repodata artifacts are cached for
+local storage are resolved against the upstream channel. Packages are kept, as
+a file never changes under its name, for good or for the channel's
+``mirror_retention_days`` (see ``conda_server.mirror_retention``). Repodata artifacts are cached for
 ``channel.mirror_cache_seconds`` seconds.
 
 HTTP fetches use a module-level ``httpx.AsyncClient`` so connection pooling
