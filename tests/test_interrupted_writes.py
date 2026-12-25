@@ -217,7 +217,7 @@ async def test_mirrored_package_cut_off_by_upstream_is_fetched_again(
     await _seed_channel(mirror_url=upstream.url)
 
     resp = await client.get(f"/{KEY}")
-    assert resp.status_code == 404
+    assert resp.status_code == 502
     assert _files(tmp_path) == []
 
     resp = await client.get(f"/{KEY}")
