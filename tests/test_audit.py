@@ -10,6 +10,7 @@ from sqlalchemy import select
 from conda_server.db import get_sessionmaker
 from conda_server.models import AuditLog, Channel, ChannelMember, User
 from tests.conftest import make_session_cookie
+from tests.test_channel_admin import _stub_index
 
 
 async def _seed_admin() -> User:
@@ -169,18 +170,12 @@ async def test_upload_audit_row(app, client, tmp_path):
         cookies={"session": cookie},
     )
 
-    class _Idx:
-        subdir = "linux-64"
-        name = "x"
-        version = "1.0"
-        build = "0"
-
     storage_module.set_storage(ObstoreStorage(LocalStore(str(tmp_path)), supports_signing=False))
     try:
         with (
             patch(
-                "conda_server.api.channels.rattler.IndexJson.from_package_archive",
-                return_value=_Idx(),
+                "conda_server.publish.rattler.IndexJson.from_package_archive",
+                return_value=_stub_index(),
             ),
             patch("conda_server.api.channels._reindex_background"),
         ):

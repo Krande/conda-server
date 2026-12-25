@@ -20,9 +20,8 @@ import pytest
 import pytest_asyncio
 from obstore.store import LocalStore, MemoryStore
 
-from conda_server import mirror, publish
+from conda_server import import_job, mirror, publish
 from conda_server import storage as storage_module
-from conda_server.api import channels as channels_api
 from conda_server.db import get_sessionmaker
 from conda_server.models import Channel
 from conda_server.storage import ObstoreStorage
@@ -292,7 +291,7 @@ def _truncating_parse(path) -> SimpleNamespace:
 async def _import(storage, channel, body: bytes) -> int:
     transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
     async with httpx.AsyncClient(transport=transport) as http, get_sessionmaker()() as session:
-        return await channels_api._import_one_package(
+        return await import_job._import_one_package(
             client=http,
             upstream_url="https://upstream.example",
             channel=channel,
@@ -309,9 +308,7 @@ async def _import(storage, channel, body: bytes) -> int:
 @pytest.mark.asyncio
 async def test_import_into_a_failing_store_leaves_no_object(storage, tmp_path, monkeypatch):
     channel = await _seed_channel()
-    monkeypatch.setattr(
-        channels_api.rattler.IndexJson, "from_package_archive", lambda path: _index()
-    )
+    monkeypatch.setattr(import_job.rattler.IndexJson, "from_package_archive", lambda path: _index())
     open_writer = obstore.open_writer_async
 
     class FailsOnSecondWrite:
@@ -332,7 +329,7 @@ async def test_import_into_a_failing_store_leaves_no_object(storage, tmp_path, m
             await self._writer.__aexit__(*exc)
 
     monkeypatch.setattr(obstore, "open_writer_async", FailsOnSecondWrite)
-    monkeypatch.setattr(channels_api, "UPLOAD_CHUNK", MIB)
+    monkeypatch.setattr(import_job, "UPLOAD_CHUNK", MIB)
 
     with pytest.raises(OSError, match="no space left"):
         await _import(storage, channel, b"x" * (3 * MIB))
@@ -342,7 +339,7 @@ async def test_import_into_a_failing_store_leaves_no_object(storage, tmp_path, m
 @pytest.mark.asyncio
 async def test_import_storing_fewer_bytes_than_spooled_fails(storage, tmp_path, monkeypatch):
     channel = await _seed_channel()
-    monkeypatch.setattr(channels_api.rattler.IndexJson, "from_package_archive", _truncating_parse)
+    monkeypatch.setattr(import_job.rattler.IndexJson, "from_package_archive", _truncating_parse)
 
     with pytest.raises(ValueError, match=f"{MIB} of {2 * MIB} bytes"):
         await _import(storage, channel, b"x" * (2 * MIB))
@@ -365,12 +362,11 @@ async def test_upload_storing_fewer_bytes_than_spooled_keeps_the_earlier_object(
             return self._body.read(size)
 
     with pytest.raises(ValueError, match=f"{MIB} of {2 * MIB} bytes"):
-        await publish.store_one_package(
+        await publish.stage_one_package(
             Upload(),
             channel,
             storage,
             "foo-1.0-0.conda",
-            {},
             max_file_bytes=100 * MIB,
             max_total_bytes=100 * MIB,
         )

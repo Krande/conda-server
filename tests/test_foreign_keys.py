@@ -21,12 +21,13 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError
 from typer.testing import CliRunner
 
-from conda_server import cleanup, cli
+from conda_server import cleanup, cli, import_job
 from conda_server import storage as storage_module
 from conda_server.api import channels as channels_api
 from conda_server.config import StorageSettings, reset_settings
 from conda_server.db import Base, dispose_engine, get_engine, get_sessionmaker
 from conda_server.indexer import IndexResult
+from conda_server.metrics import REINDEX_RUNS
 from conda_server.models import (
     ApiKey,
     AuditLog,
@@ -75,7 +76,7 @@ def local_storage(tmp_path):
 def reported(monkeypatch) -> list[BaseException]:
     """The exceptions handed to the failure reporter by background work."""
     seen: list[BaseException] = []
-    for module in (channels_api, cleanup):
+    for module in (channels_api, import_job, cleanup):
         monkeypatch.setattr(module, "report_exception", lambda exc, **_: seen.append(exc))
     return seen
 
@@ -261,12 +262,12 @@ async def _import_while(seeded, local_storage, monkeypatch, action) -> None:
     def _index(path):
         return SimpleNamespace(name="pkg-b", version="1.0.0", build="h0", subdir="linux-64")
 
-    monkeypatch.setattr(channels_api.rattler.IndexJson, "from_package_archive", _index)
-    monkeypatch.setattr(channels_api, "_IMPORT_CONCURRENCY", 1)
-    monkeypatch.setattr(channels_api, "get_upstream_client", _Upstream)
+    monkeypatch.setattr(import_job.rattler.IndexJson, "from_package_archive", _index)
+    monkeypatch.setattr(import_job, "_IMPORT_CONCURRENCY", 1)
+    monkeypatch.setattr(import_job, "get_upstream_client", _Upstream)
     storage_module.set_storage(_DuringUpload(local_storage, action))
     suffixes = ("conda", "tar.bz2")
-    await channels_api._run_import_job(
+    await import_job._run_import_job(
         job_id=seeded.imported,
         channel_id=seeded.channel,
         channel_name="one",
@@ -343,8 +344,11 @@ async def test_a_reindex_ends_quietly_when_its_channel_is_deleted(
         return IndexResult(channel="one", added=1, removed=0, updated=0)
 
     monkeypatch.setattr("conda_server.publish.reindex_channel", _reindex)
+    counters = [REINDEX_RUNS.labels(channel="one", result=r) for r in ("missing", "failure")]
+    before = [counter._value.get() for counter in counters]
     await channels_api._reindex_background("one")
     assert reported == []
+    assert [c._value.get() - b for c, b in zip(counters, before, strict=True)] == [1, 0]
     assert await _count(Package) == 0
 
 
