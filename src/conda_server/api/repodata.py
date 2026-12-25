@@ -15,7 +15,12 @@ from conda_server.config import get_settings
 from conda_server.db import SessionDep
 from conda_server.indexer import repodata_payload
 from conda_server.metrics import MIRROR_CACHE_HITS
-from conda_server.mirror import fetch_package, fetch_repodata, head_upstream
+from conda_server.mirror import (
+    UpstreamUnavailable,
+    fetch_package,
+    fetch_repodata,
+    head_upstream,
+)
 from conda_server.models import Channel, Package, PackageVersion, User
 from conda_server.storage import get_storage
 
@@ -112,12 +117,20 @@ async def get_channel_file(
 
     head_only = request.method == "HEAD"
 
-    if filename in REPODATA_FILES:
-        return await _serve_repodata(channel, subdir, filename, session, head_only)
-    if _is_shard(filename):
-        return await _serve_shard(channel, subdir, filename, head_only)
-    if filename.endswith((".conda", ".tar.bz2")):
-        return await _serve_package(channel, subdir, filename, session, head_only)
+    try:
+        if filename in REPODATA_FILES:
+            return await _serve_repodata(channel, subdir, filename, session, head_only)
+        if _is_shard(filename):
+            return await _serve_shard(channel, subdir, filename, head_only)
+        if filename.endswith((".conda", ".tar.bz2")):
+            return await _serve_package(channel, subdir, filename, session, head_only)
+    except UpstreamUnavailable as exc:
+        # Not a 404: a client would take the file for missing and give up,
+        # where it can try the next mirror or try again.
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="the upstream channel can't be reached right now",
+        ) from exc
 
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="file not found")
 
@@ -323,7 +336,7 @@ async def _head_mirror_content(
     if channel.mirror_url:
         url = f"{channel.mirror_url.rstrip('/')}/{subdir}/{filename}"
         upstream = await head_upstream(url)
-        if upstream is not None and upstream.status_code == 200:
+        if upstream is not None:
             content_length = upstream.headers.get("content-length", "0")
             return Response(
                 status_code=status.HTTP_200_OK,
