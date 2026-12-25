@@ -113,11 +113,8 @@ class CleanupSettings(Section):
     about_backfill_per_sweep: int = 0
 
 
-class MirrorSettings(BaseModel):
-    """Limits on what mirror channels fetch from their upstream.
-
-    A plain model for the same reason as ``UpstreamSettings``.
-    """
+class MirrorSettings(Section):
+    """Limits on what mirror channels fetch from their upstream."""
 
     # Cap on one fetched file, repodata and packages alike, in bytes as
     # stored. The largest packages of the big public channels are just under

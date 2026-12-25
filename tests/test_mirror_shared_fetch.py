@@ -266,12 +266,16 @@ async def test_shutdown_stops_a_fetch_in_progress(app, client, storage, upstream
 # -------- failures -------------------------------------------------------
 
 
+def _not_found(request):
+    return httpx.Response(404)
+
+
 def _refused(request):
     raise httpx.ConnectError("refused")
 
 
 FAILURES = [
-    pytest.param(lambda request: httpx.Response(404), id="404"),
+    pytest.param(_not_found, id="404"),
     pytest.param(lambda request: httpx.Response(500), id="500"),
     pytest.param(_refused, id="refused"),
     pytest.param(
@@ -292,7 +296,8 @@ async def test_a_failure_reaches_every_waiter_and_is_not_remembered(
     await _seed()
     succeed, upstream.respond = upstream.respond, failure
     answers = await _round(client, storage, upstream, path)
-    assert [a.status_code for a in answers] == [404] * N
+    expected = 404 if failure is _not_found else 502
+    assert [a.status_code for a in answers] == [expected] * N
     assert len({a.content for a in answers}) == 1
     assert len(upstream.calls) == 1
     assert _files(tmp_path) == []

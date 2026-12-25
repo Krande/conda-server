@@ -35,6 +35,23 @@ from conda_server.models import Channel
 from conda_server.storage import ObjectMeta, ObstoreStorage, Storage
 
 
+class UpstreamUnavailable(Exception):
+    """The upstream couldn't be asked, or answered with something else than the file or "not found".
+
+    Kept apart from a missing file: a client that is told 404 gives the file up,
+    while a 502 makes it try the next mirror or try again.
+    """
+
+
+class UpstreamTooLarge(Exception):
+    """The upstream's file exceeds ``mirror.max_file_bytes``. Answered with 502."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(
+            f"the upstream's file is larger than the {limit} bytes this server mirrors at most"
+        )
+
+
 def _package_kind(filename: str) -> str:
     """Classify a package-path filename for metric labels."""
     if filename.endswith((".conda", ".tar.bz2")):
@@ -54,14 +71,8 @@ _SHUTDOWN_GRACE = 5.0
 
 log = get_logger(__name__)
 
-
-class UpstreamTooLarge(Exception):
-    """The upstream's file exceeds ``mirror.max_file_bytes``. Answered with 502."""
-
-    def __init__(self, limit: int) -> None:
-        super().__init__(
-            f"the upstream's file is larger than the {limit} bytes this server mirrors at most"
-        )
+# What an upstream answers for a file it doesn't have.
+_MISSING = (404, 410)
 
 
 @dataclass
@@ -160,18 +171,19 @@ def _mirror_url(channel: Channel, subdir: str, filename: str) -> str | None:
 async def head_upstream(url: str) -> httpx.Response | None:
     """Send a HEAD to an upstream URL using the shared httpx client.
 
-    Returns the response on any <500 status so callers can forward
-    200/404 verbatim; returns None on transport errors or 5xx so the
-    caller can decide whether to 404 or fall back to a cached copy.
+    Returns the response when the file is there, None when the upstream
+    doesn't have it. Raises ``UpstreamUnavailable`` when it can't be told.
     """
     try:
         response = await _get_client().head(url, follow_redirects=True)
     except httpx.HTTPError as exc:
         log.warning("mirror.head_error", url=url, error=str(exc))
+        raise UpstreamUnavailable(url) from exc
+    if response.status_code in _MISSING:
         return None
-    if response.status_code >= 500:
+    if response.status_code != 200:
         log.warning("mirror.head_status", url=url, status=response.status_code)
-        return None
+        raise UpstreamUnavailable(url)
     return response
 
 
@@ -202,9 +214,13 @@ async def _stream_upstream_to_storage(
 ) -> int | None:
     """Pipe an upstream response straight into object storage.
 
-    Returns the number of bytes written, or None on 4xx/5xx or transport error.
-    Raises :class:`UpstreamTooLarge` past ``mirror.max_file_bytes``, before
-    the transfer if the upstream announces the size.
+    Returns the number of bytes written, or None when the upstream doesn't
+    have the file (404 or 410). Raises ``UpstreamUnavailable`` on any other
+    status than 200 and on a transport error, and ``UpstreamTooLarge`` past
+    ``mirror.max_file_bytes``, before the transfer if the upstream announces
+    the size. Both are the upstream's trouble: logged, not reported. Any other
+    exception is a failure to store the file, and is reported.
+
     Memory usage is bounded to ``_STREAM_CHUNK`` bytes per in-flight request;
     conda-forge's ~150 MB repodata no longer needs to fit in the pod all at once.
     """
@@ -213,11 +229,11 @@ async def _stream_upstream_to_storage(
     content_type, content_disposition = _upstream_headers_for(filename)
     try:
         async with client.stream("GET", url) as response:
-            if response.status_code == 404:
+            if response.status_code in _MISSING:
                 return None
-            if response.status_code >= 400:
+            if response.status_code != 200:
                 log.warning("mirror.fetch_status", url=url, status=response.status_code)
-                return None
+                raise UpstreamUnavailable(url)
 
             # Of a compressed transfer the header gives the compressed size,
             # while the decoded bytes are what is stored.
@@ -257,9 +273,10 @@ async def _stream_upstream_to_storage(
         log.warning("mirror.fetch_too_large", url=url, limit=limit)
         raise
     except httpx.HTTPError as exc:
-        # The upstream's trouble, not ours: logged, not reported.
         log.warning("mirror.fetch_error", url=url, error=str(exc))
-        return None
+        raise UpstreamUnavailable(url) from exc
+    except UpstreamUnavailable:
+        raise
     except Exception as exc:
         # Storing what the upstream sent failed. Reported as a mirror
         # fetch (the request that triggered it then won't report it again).
@@ -268,7 +285,10 @@ async def _stream_upstream_to_storage(
 
 
 async def fetch_package(storage: Storage, channel: Channel, subdir: str, filename: str) -> bool:
-    """Fetch a package from upstream, caching forever. Returns True on success.
+    """Fetch a package from upstream, caching forever. Returns True on success,
+    False when the upstream doesn't have it; raises ``UpstreamUnavailable`` when
+    the fetch failed and ``UpstreamTooLarge`` when the file is over the limit.
+    Concurrent calls for the same file share one fetch and its outcome.
 
     The bytes never land in memory as a single blob — they're streamed from
     httpx straight into obstore. The caller is expected to serve them via
@@ -295,7 +315,7 @@ async def _download_package(
     kind = _package_kind(filename)
     try:
         written = await _stream_upstream_to_storage(url, storage, key, filename)
-    except UpstreamTooLarge:
+    except (UpstreamUnavailable, UpstreamTooLarge):
         MIRROR_UPSTREAM_FETCHES.labels(channel=channel_name, kind=kind, result="failure").inc()
         raise
     if written is None:
@@ -318,14 +338,15 @@ async def fetch_repodata(storage: Storage, channel: Channel, subdir: str, filena
 
     Returns True when a usable cached object is available after the call
     (either already within TTL, just refreshed, or a stale fallback worth
-    serving). Returns False only when upstream gave us nothing AND there's
-    no cached copy; raises :class:`UpstreamTooLarge` if there is none
-    because upstream's is over the limit.
+    serving). Without a cached copy: False when the upstream doesn't have the
+    file, ``UpstreamUnavailable`` when it couldn't be fetched and
+    ``UpstreamTooLarge`` when it is over the limit. Concurrent calls for the
+    same file share one fetch and its outcome.
 
     Cache freshness is keyed on the object's ``last_modified`` timestamp.
     When the cached file is older than ``channel.mirror_cache_seconds``, we
-    refetch upstream. On upstream failure with a stale-but-present cached
-    copy, we fall back to the stale copy (better to serve stale than to 404).
+    refetch upstream. When that yields no file, for any of these reasons, and a
+    stale copy is present, we fall back to it (better to serve stale than to fail).
     """
     url = _mirror_url(channel, subdir, filename)
     if url is None:
@@ -352,7 +373,7 @@ async def _refresh_repodata(
 
     try:
         written = await _stream_upstream_to_storage(url, storage, key, filename)
-    except UpstreamTooLarge:
+    except (UpstreamUnavailable, UpstreamTooLarge):
         if meta is None:
             MIRROR_UPSTREAM_FETCHES.labels(
                 channel=channel_name, kind="repodata", result="failure"
