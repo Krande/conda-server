@@ -9,6 +9,7 @@ import {
   useBackfillJob,
   useDeleteChannel,
   useReindexChannel,
+  useSetMirrorRetention,
 } from "@/lib/queries";
 import type { Channel } from "@/lib/types";
 
@@ -65,6 +66,8 @@ export function ChannelAdminCard({ channel }: { channel: Channel }) {
           )}
           {reindex.error && <ErrorState error={reindex.error} />}
         </div>
+
+        {channel.mirror_url && <MirrorRetentionSection channel={channel} />}
 
         <BackfillAboutSection channelName={channel.name} mirror={Boolean(channel.mirror_url)} />
 
@@ -192,5 +195,53 @@ function BackfillAboutSection({
       {start.error && <ErrorState error={start.error} />}
       {job.error && <ErrorState error={job.error} />}
     </div>
+  );
+}
+
+/** How long a mirror keeps the packages it has fetched. */
+function MirrorRetentionSection({ channel }: { channel: Channel }) {
+  const save = useSetMirrorRetention();
+  const saved = channel.mirror_retention_days?.toString() ?? "";
+  const [days, setDays] = useState(saved);
+
+  const handleSave = (e: React.FormEvent) => {
+    e.preventDefault();
+    save.mutate({ name: channel.name, days: days ? Number(days) : null });
+  };
+
+  return (
+    <form
+      onSubmit={handleSave}
+      className="space-y-2 border-t border-amber-200 pt-4 dark:border-amber-900/60"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <label htmlFor="mirror-retention" className="min-w-0 flex-1">
+          <span className="block text-sm font-medium text-slate-900 dark:text-slate-100">
+            Delete fetched packages after (days)
+          </span>
+          <span className="block text-xs text-slate-600 dark:text-slate-400">
+            Counted from when a package was fetched, checked once a day. It is fetched again when
+            needed, unless the upstream has removed it. Leave empty to keep packages for good.
+          </span>
+        </label>
+        <div className="flex items-center gap-2">
+          <div className="w-28">
+            <Input
+              id="mirror-retention"
+              type="number"
+              min="1"
+              max="3650"
+              placeholder="for good"
+              value={days}
+              onChange={(e) => setDays(e.target.value)}
+            />
+          </div>
+          <Button type="submit" variant="secondary" loading={save.isPending} disabled={days === saved}>
+            Save
+          </Button>
+        </div>
+      </div>
+      {save.error && <ErrorState error={save.error} />}
+    </form>
   );
 }

@@ -74,6 +74,12 @@ def _contains(outer: tuple[str, ...], inner: tuple[str, ...]) -> bool:
     return inner[: len(outer)] == outer
 
 
+def prefixes_overlap(a: str, b: str) -> bool:
+    """Whether one prefix equals, contains or lies inside the other."""
+    first, second = _segments(a), _segments(b)
+    return _contains(first, second) or _contains(second, first)
+
+
 @contextlib.asynccontextmanager
 async def storage_prefix_lock(session: AsyncSession) -> AsyncIterator[None]:
     """Hold the right to claim or give up a storage prefix.
