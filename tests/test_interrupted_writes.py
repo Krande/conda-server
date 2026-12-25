@@ -365,12 +365,11 @@ async def test_upload_storing_fewer_bytes_than_spooled_keeps_the_earlier_object(
             return self._body.read(size)
 
     with pytest.raises(ValueError, match=f"{MIB} of {2 * MIB} bytes"):
-        await publish.store_one_package(
+        await publish.stage_one_package(
             Upload(),
             channel,
             storage,
             "foo-1.0-0.conda",
-            {},
             max_file_bytes=100 * MIB,
             max_total_bytes=100 * MIB,
         )
