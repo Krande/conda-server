@@ -27,6 +27,14 @@ from conda_server.models import Channel
 from conda_server.storage import ObstoreStorage, Storage
 
 
+class UpstreamUnavailable(Exception):
+    """The upstream couldn't be asked, or answered with something else than the file or "not found".
+
+    Kept apart from a missing file: a client that is told 404 gives the file up,
+    while a 502 makes it try the next mirror or try again.
+    """
+
+
 def _package_kind(filename: str) -> str:
     """Classify a package-path filename for metric labels."""
     if filename.endswith((".conda", ".tar.bz2")):
@@ -42,6 +50,9 @@ def _package_kind(filename: str) -> str:
 _STREAM_CHUNK = 1 * 1024 * 1024
 
 log = get_logger(__name__)
+
+# What an upstream answers for a file it doesn't have.
+_MISSING = (404, 410)
 
 _client: httpx.AsyncClient | None = None
 
@@ -83,18 +94,19 @@ def _mirror_url(channel: Channel, subdir: str, filename: str) -> str | None:
 async def head_upstream(url: str) -> httpx.Response | None:
     """Send a HEAD to an upstream URL using the shared httpx client.
 
-    Returns the response on any <500 status so callers can forward
-    200/404 verbatim; returns None on transport errors or 5xx so the
-    caller can decide whether to 404 or fall back to a cached copy.
+    Returns the response when the file is there, None when the upstream
+    doesn't have it. Raises ``UpstreamUnavailable`` when it can't be told.
     """
     try:
         response = await _get_client().head(url, follow_redirects=True)
     except httpx.HTTPError as exc:
         log.warning("mirror.head_error", url=url, error=str(exc))
+        raise UpstreamUnavailable(url) from exc
+    if response.status_code in _MISSING:
         return None
-    if response.status_code >= 500:
+    if response.status_code != 200:
         log.warning("mirror.head_status", url=url, status=response.status_code)
-        return None
+        raise UpstreamUnavailable(url)
     return response
 
 
@@ -125,7 +137,8 @@ async def _stream_upstream_to_storage(
 ) -> int | None:
     """Pipe an upstream response straight into object storage.
 
-    Returns the number of bytes written, or None on 4xx/5xx or transport error.
+    Returns the number of bytes written, or None when the upstream doesn't
+    have the file. Raises ``UpstreamUnavailable`` when the fetch failed.
     Memory usage is bounded to ``_STREAM_CHUNK`` bytes per in-flight request;
     conda-forge's ~150 MB repodata no longer needs to fit in the pod all at once.
     """
@@ -133,11 +146,11 @@ async def _stream_upstream_to_storage(
     content_type, content_disposition = _upstream_headers_for(filename)
     try:
         async with client.stream("GET", url) as response:
-            if response.status_code == 404:
+            if response.status_code in _MISSING:
                 return None
-            if response.status_code >= 400:
+            if response.status_code != 200:
                 log.warning("mirror.fetch_status", url=url, status=response.status_code)
-                return None
+                raise UpstreamUnavailable(url)
 
             async def _chunks():
                 async for chunk in response.aiter_bytes(_STREAM_CHUNK):
@@ -164,7 +177,9 @@ async def _stream_upstream_to_storage(
     except httpx.HTTPError as exc:
         # The upstream's trouble, not ours: logged, not reported.
         log.warning("mirror.fetch_error", url=url, error=str(exc))
-        return None
+        raise UpstreamUnavailable(url) from exc
+    except UpstreamUnavailable:
+        raise
     except Exception as exc:
         # Storing what the upstream sent failed. Reported as a mirror
         # fetch (the request that triggered it then won't report it again).
@@ -173,7 +188,9 @@ async def _stream_upstream_to_storage(
 
 
 async def fetch_package(storage: Storage, channel: Channel, subdir: str, filename: str) -> bool:
-    """Fetch a package from upstream, caching forever. Returns True on success.
+    """Fetch a package from upstream, caching forever. Returns True on success,
+    False when the upstream doesn't have it; raises ``UpstreamUnavailable`` when
+    the fetch failed.
 
     The bytes never land in memory as a single blob — they're streamed from
     httpx straight into obstore. The caller is expected to serve them via
@@ -184,7 +201,11 @@ async def fetch_package(storage: Storage, channel: Channel, subdir: str, filenam
         return False
     key = _mirror_key(channel, subdir, filename)
     kind = _package_kind(filename)
-    written = await _stream_upstream_to_storage(url, storage, key, filename)
+    try:
+        written = await _stream_upstream_to_storage(url, storage, key, filename)
+    except UpstreamUnavailable:
+        MIRROR_UPSTREAM_FETCHES.labels(channel=channel.name, kind=kind, result="failure").inc()
+        raise
     if written is None:
         MIRROR_UPSTREAM_FETCHES.labels(channel=channel.name, kind=kind, result="failure").inc()
         return False
@@ -199,8 +220,8 @@ async def fetch_repodata(storage: Storage, channel: Channel, subdir: str, filena
 
     Returns True when a usable cached object is available after the call
     (either already within TTL, just refreshed, or a stale fallback worth
-    serving). Returns False only when upstream gave us nothing AND there's
-    no cached copy.
+    serving). Without a cached copy: False when the upstream doesn't have the
+    file, ``UpstreamUnavailable`` when it couldn't be fetched.
 
     Cache freshness is keyed on the object's ``last_modified`` timestamp.
     When the cached file is older than ``channel.mirror_cache_seconds``, we
@@ -219,7 +240,12 @@ async def fetch_repodata(storage: Storage, channel: Channel, subdir: str, filena
             MIRROR_CACHE_HITS.labels(channel=channel.name, kind="repodata").inc()
             return True
 
-    written = await _stream_upstream_to_storage(url, storage, key, filename)
+    failed: UpstreamUnavailable | None = None
+    written = None
+    try:
+        written = await _stream_upstream_to_storage(url, storage, key, filename)
+    except UpstreamUnavailable as exc:
+        failed = exc
     if written is None:
         if meta is not None:
             MIRROR_UPSTREAM_FETCHES.labels(
@@ -230,6 +256,8 @@ async def fetch_repodata(storage: Storage, channel: Channel, subdir: str, filena
         MIRROR_UPSTREAM_FETCHES.labels(
             channel=channel.name, kind="repodata", result="failure"
         ).inc()
+        if failed is not None:
+            raise failed
         return False
 
     MIRROR_UPSTREAM_FETCHES.labels(channel=channel.name, kind="repodata", result="success").inc()
