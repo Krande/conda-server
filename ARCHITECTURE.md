@@ -47,9 +47,17 @@ A modern, general-purpose conda server built on the [rattler](https://github.com
 2. `py-rattler` reads `info/index.json` from the spooled file; the declared
    subdir decides where the artifact is stored. `info/about.json` is read from
    the same file, while it is still local and therefore free.
-3. Stream the archive into object storage.
-4. Merge the new record into the subdir's `repodata.json` (+ `.zst`) and upsert
-   the `PackageVersion` row.
+3. Stream the archive into object storage, without making it visible at its key
+   yet. No lock is held, however long the client or the transfer takes.
+4. Under the channel's write lock: check that the channel still exists and
+   whether the key is taken, make the archive visible, merge the new record into
+   the subdir's `repodata.json` (+ `.zst`), upsert the `PackageVersion` row and
+   commit. Two overlapping uploads of one filename, or an upload and a delete,
+   therefore leave a record that describes the stored bytes, or neither. A batch
+   does this once, or once per group when its archives together may keep 64 MiB
+   or more in memory. An archive over 10 MiB is sent in parts, at most 4 at once,
+   so it counts for up to 50 MiB, which is also the most of it that can still be
+   on its way when the lock is taken.
 5. **Only then** respond.
 
 Step 5 is the point. Updating the index from a task scheduled to run *after* the
@@ -104,8 +112,8 @@ cost is the channel's egress, which is why it is an explicit operator decision
 rather than the price of a routine reindex.
 
 The upload path publishes the record for the bytes it just stored, replacing
-any record for the same filename, so it does not create this state; a crash
-between the object write and the index write does, and this is the way back.
+any record for the same filename, so it does not create this state; a failure
+or crash between the object write and the index write does, and this is the way back.
 
 #### Package metadata (`info/about.json`)
 
