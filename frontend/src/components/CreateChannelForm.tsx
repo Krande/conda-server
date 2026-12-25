@@ -36,6 +36,7 @@ export function CreateChannelForm({
   const [mirrorEnabled, setMirrorEnabled] = useState(false);
   const [mirrorUrl, setMirrorUrl] = useState("https://conda.anaconda.org/conda-forge");
   const [mirrorTtl, setMirrorTtl] = useState("900");
+  const [mirrorDays, setMirrorDays] = useState("");
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -45,6 +46,7 @@ export function CreateChannelForm({
       private: isPrivate,
       mirror_url: mirrorEnabled ? mirrorUrl.trim() : undefined,
       mirror_cache_seconds: mirrorEnabled ? Number(mirrorTtl) : undefined,
+      mirror_retention_days: mirrorEnabled && mirrorDays ? Number(mirrorDays) : undefined,
     });
     setName("");
     setDescription("");
@@ -100,7 +102,7 @@ export function CreateChannelForm({
           Mirror an upstream channel (proxy + cache)
         </label>
         {mirrorEnabled && (
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-[1fr_160px]">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-[1fr_160px_160px]">
             <label className="block">
               <FieldLabel>Upstream URL</FieldLabel>
               <Input
@@ -122,6 +124,17 @@ export function CreateChannelForm({
                 max="86400"
                 value={mirrorTtl}
                 onChange={(e) => setMirrorTtl(e.target.value)}
+              />
+            </label>
+            <label className="block">
+              <FieldLabel>Keep packages (days)</FieldLabel>
+              <Input
+                type="number"
+                min="1"
+                max="3650"
+                placeholder="for good"
+                value={mirrorDays}
+                onChange={(e) => setMirrorDays(e.target.value)}
               />
             </label>
           </div>
