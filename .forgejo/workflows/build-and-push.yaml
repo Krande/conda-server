@@ -1,7 +1,8 @@
 name: Build and push conda-server
 
-# Runs on EVERY push to ANY branch (plus manual dispatch): builds the image,
-# pushes it to the registry, then bumps the image tag in the gitops repo with
+# Runs on every branch push (plus manual dispatch): builds the image and pushes
+# it to the registry. Only for the main branch (refs/heads/main) does it also
+# tag the image `latest` and bump the image tag in the gitops repo with
 # `deputy gitops-update` (https://github.com/Krande/deputy).
 #
 # Every environment-specific value — git host, image repo, gitops repo, the
@@ -13,7 +14,8 @@ name: Build and push conda-server
 #   FORGEJO_HOST          - git host, e.g. git.example.com
 #   REGISTRY_IMAGE          - image repo, e.g. registry.example.com/library/conda-server
 #   REGISTRY_DOCKER_CONFIG  - ~/.docker/config.json contents with registry creds
-# Gitops step (all optional; the step self-skips unless the first four are set):
+# Gitops step (main only; all optional, the step self-skips unless the first four
+# are set):
 #   GITOPS_REPO           - <owner>/<repo> of the gitops repo
 #   K8S_GITOPS_TOKEN      - PAT with write:repository on the gitops repo
 #   GITOPS_MANIFEST       - manifest path inside the gitops repo
@@ -61,12 +63,15 @@ jobs:
           docker push "${REGISTRY_IMAGE}:${TAG}"
           docker push "${REGISTRY_IMAGE}:${BRANCH_TAG}"
           # `latest` tracks main only.
-          if [ "${GITHUB_REF_NAME}" = "main" ]; then
+          # The full ref, because a tag can be called main too.
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
             docker tag "${REGISTRY_IMAGE}:${TAG}" "${REGISTRY_IMAGE}:latest"
             docker push "${REGISTRY_IMAGE}:latest"
           fi
 
       - name: Bump image in gitops (deputy)
+        # Main branch only, for pushes and manual dispatch alike.
+        if: github.ref == 'refs/heads/main'
         env:
           GITOPS_TOKEN: ${{ secrets.K8S_GITOPS_TOKEN }}
           GITOPS_REPO: ${{ secrets.GITOPS_REPO }}
@@ -74,6 +79,11 @@ jobs:
           GITOPS_IMAGE_PATHS: ${{ secrets.GITOPS_IMAGE_PATHS }}
           CI_EMAIL: ${{ secrets.CI_EMAIL }}
         run: |
+          # `==` in `if:` ignores case, so compare exactly here as well.
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "${GITHUB_REF} is not refs/heads/main — skipping gitops update."
+            exit 0
+          fi
           if [ -z "$GITOPS_TOKEN" ] || [ -z "$GITOPS_REPO" ] \
              || [ -z "$GITOPS_MANIFEST" ] || [ -z "$GITOPS_IMAGE_PATHS" ]; then
             echo "gitops secrets not fully set — skipping gitops update."
