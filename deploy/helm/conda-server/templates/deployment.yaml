@@ -1,3 +1,4 @@
+{{- $localStorage := include "conda-server.localStorage" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -8,12 +9,19 @@ spec:
   replicas: {{ .Values.replicas }}
   revisionHistoryLimit: 2
   strategy:
+    {{- if eq $localStorage "single" }}
+    # Only one node can mount the packages volume. A rolling update would
+    # start the new pod first, possibly on another node, where it waits for
+    # the volume the old pod still holds.
+    type: Recreate
+    {{- else }}
     # Stateless once the DB + S3 are externalised — surge-up rolling
     # update gives zero-downtime deploys.
     type: RollingUpdate
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 0
+    {{- end }}
   selector:
     matchLabels:
       {{- include "conda-server.selectorLabels" . | nindent 6 }}
@@ -36,11 +44,19 @@ spec:
         {{- end }}
     spec:
       automountServiceAccountToken: false
+      # Kubernetes would set <SERVICE>_PORT=tcp://<ip>:<port> for every Service
+      # in the namespace. For one named conda-server that is
+      # CONDA_SERVER_PORT, which the server reads as its own port.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1001
         runAsGroup: 1001
         fsGroup: 1001
+        {{- if has $localStorage (list "single" "shared") }}
+        # Don't walk every package at each start to set its group again.
+        fsGroupChangePolicy: OnRootMismatch
+        {{- end }}
         seccompProfile:
           type: RuntimeDefault
       {{- with .Values.imagePullSecrets }}
@@ -51,8 +67,10 @@ spec:
       hostAliases:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.postgresql.enabled }}
+      {{- $migrate := and .Values.migrationJob.enabled (not (include "conda-server.migrateInHook" .)) }}
+      {{- if or .Values.postgresql.enabled $migrate }}
       initContainers:
+        {{- if .Values.postgresql.enabled }}
         # Block until the bundled Postgres accepts connections —
         # otherwise the API pod crashloops while the DB StatefulSet is
         # still booting on a fresh install.
@@ -70,6 +88,13 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+        {{- end }}
+        {{- if $migrate }}
+        # Migrate here rather than in the hook Job, which would run before
+        # the chart's Secret or Postgres exist. Pods that start together
+        # take turns: the migration holds a lock in Postgres.
+        {{- include "conda-server.migrateContainer" . | nindent 8 }}
+        {{- end }}
       {{- end }}
       containers:
         - name: api
@@ -115,14 +140,21 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             - name: CONDA_SERVER_STORAGE__PRESIGN_TTL_SECONDS
-              value: {{ .Values.storage.presignTtlSeconds | quote }}
-            {{- if eq .Values.storage.backend "s3" }}
+              value: {{ .Values.storage.presignTtlSeconds | int64 | quote }}
+            {{- /*
+            All optional: without them the storage client uses the pod's own
+            identity. s3: key pair; azure: account name and key; gcs: only
+            the second, a service-account JSON.
+            */}}
+            {{- if has .Values.storage.backend (list "s3" "azure") }}
             - name: CONDA_SERVER_STORAGE__ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
                   name: {{ include "conda-server.secretName" . }}
                   key: {{ .Values.secretKeys.s3AccessKeyId }}
                   optional: true
+            {{- end }}
+            {{- if ne .Values.storage.backend "local" }}
             - name: CONDA_SERVER_STORAGE__SECRET_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
@@ -141,16 +173,18 @@ spec:
                 secretKeyRef:
                   name: {{ include "conda-server.secretName" . }}
                   key: {{ .Values.secretKeys.sessionSecret }}
+            # int64: Helm reads numbers as floats and would write a large one
+            # as 1.073741824e+09, which the server rejects as an integer.
             - name: CONDA_SERVER_UPLOAD__MAX_FILE_BYTES
-              value: {{ .Values.app.uploadMaxFileBytes | quote }}
+              value: {{ .Values.app.uploadMaxFileBytes | int64 | quote }}
             - name: CONDA_SERVER_UPLOAD__MAX_TOTAL_BYTES
-              value: {{ .Values.app.uploadMaxTotalBytes | quote }}
+              value: {{ .Values.app.uploadMaxTotalBytes | int64 | quote }}
             - name: CONDA_SERVER_CLEANUP__IMPORT_JOB_TTL_DAYS
-              value: {{ .Values.app.cleanupImportJobTtlDays | quote }}
+              value: {{ .Values.app.cleanupImportJobTtlDays | int64 | quote }}
             - name: CONDA_SERVER_CLEANUP__INTERVAL_SECONDS
-              value: {{ .Values.app.cleanupIntervalSeconds | quote }}
+              value: {{ .Values.app.cleanupIntervalSeconds | int64 | quote }}
             - name: CONDA_SERVER_CLEANUP__ABOUT_BACKFILL_PER_SWEEP
-              value: {{ .Values.app.cleanupAboutBackfillPerSweep | quote }}
+              value: {{ .Values.app.cleanupAboutBackfillPerSweep | int64 | quote }}
             - name: CONDA_SERVER_UPSTREAM__ALLOWED_INTERNAL
               value: {{ .Values.app.upstreamAllowedInternal | toJson | quote }}
             {{- with .Values.app.oidc.issuer }}
@@ -182,6 +216,10 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if $localStorage }}
+            - name: packages
+              mountPath: {{ .Values.storage.url | quote }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -201,4 +239,17 @@ spec:
       {{- end }}
       volumes:
         - name: tmp
+          {{- /* No tmpVolume at all after an upgrade with --reuse-values. */}}
+          emptyDir:
+            {{- with (.Values.tmpVolume | default dict).sizeLimit }}
+            sizeLimit: {{ . }}
+            {{- else }} {}
+            {{- end }}
+        {{- if eq $localStorage "ephemeral" }}
+        - name: packages
           emptyDir: {}
+        {{- else if $localStorage }}
+        - name: packages
+          persistentVolumeClaim:
+            claimName: {{ include "conda-server.packagesClaim" . }}
+        {{- end }}

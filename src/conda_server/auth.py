@@ -10,7 +10,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from conda_server.config import DEFAULT_SESSION_SECRET, AuthSettings, get_settings
-from conda_server.db import SessionDep
+from conda_server.db import SessionDep, get_sessionmaker
 from conda_server.logging import get_logger
 from conda_server.models import ApiKey, Channel, ChannelMember, User
 
@@ -196,6 +196,18 @@ async def require_channel_writer(
             detail="Write access required",
         )
     return channel
+
+
+async def recheck_channel_writer(request: Request, name: str) -> None:
+    """Refuse, as the first check would, a caller who lost write access since.
+
+    For a request that takes long between the check and the write. Reads in a
+    session of its own: the request's session holds the rows of the first
+    check, and would answer with them. Returns the connection before it returns.
+    """
+    async with get_sessionmaker()() as session:
+        user = await current_user(await current_user_optional(request, session))
+        await require_channel_writer(name, session, user)
 
 
 async def require_channel_owner(

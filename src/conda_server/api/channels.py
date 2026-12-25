@@ -15,9 +15,8 @@ from fastapi import (
     APIRouter,
     BackgroundTasks,
     Depends,
-    File,
     HTTPException,
-    UploadFile,
+    Request,
     status,
 )
 from pydantic import BaseModel, Field
@@ -25,11 +24,20 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from conda_server import audit
+from conda_server.api.upload_body import (
+    FILE_SCHEMA,
+    FieldPart,
+    UploadBody,
+    missing_file,
+    multipart_openapi,
+    not_a_file,
+)
 from conda_server.auth import (
     AccessLevel,
     channel_access_level,
     current_user,
     current_user_optional,
+    recheck_channel_writer,
     require_admin,
     require_channel_owner,
     require_channel_writer,
@@ -74,17 +82,20 @@ from conda_server.models import (
 )
 from conda_server.package_about import read_package_about
 from conda_server.publish import (
+    MAX_STAGED_MEMORY,
     UPLOAD_CHUNK,
     VALID_SUBDIRS,
+    ChannelGone,
     PackageExists,
-    StoredPackage,
+    StagedPackage,
     channel_is_gone,
     channel_write_lock,
     package_name_str,
-    publish_uploads,
+    publish_staged,
     remove_records,
+    require_channel,
     run_reindex_by_name,
-    store_one_package,
+    stage_one_package,
 )
 from conda_server.storage import get_storage
 from conda_server.upstream_client import get_upstream_client
@@ -324,7 +335,10 @@ async def delete_channel(
     # wipe is recorded in the same transaction: until it has finished, in
     # this process or a later one, no new channel can use the prefix.
     wipe = ChannelStorageWipe(channel_name=channel.name, storage_prefix=channel.storage_prefix)
-    async with storage_prefix_lock(session):
+    # The write lock lets an upload that is being published finish, so the
+    # wipe finds what it stored; a later one sees that the channel is gone.
+    # Always taken before the prefix lock, never while holding it.
+    async with channel_write_lock(session, channel.id), storage_prefix_lock(session):
         await session.delete(channel)
         session.add(wipe)
         await audit.record(session, user, "channel.delete", channel_name=wipe.channel_name)
@@ -544,13 +558,21 @@ async def _assert_not_last_owner(session, channel_id: int) -> None:
 # --- package upload / delete -------------------------------------------
 
 
-@router.post("/{name}/packages", status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "/{name}/packages",
+    status_code=status.HTTP_202_ACCEPTED,
+    openapi_extra=multipart_openapi(
+        "Body_upload_packages_api_channels__name__packages_post",
+        {"files": {"type": "array", "items": FILE_SCHEMA, "title": "Files"}},
+        required=["files"],
+    ),
+)
 async def upload_packages(
     name: str,
+    request: Request,
     session: SessionDep,
     user: Annotated[User, Depends(current_user)],
     channel: Annotated[Channel, Depends(require_channel_writer)],
-    files: Annotated[list[UploadFile], File()],
 ) -> dict[str, Any]:
     """Upload one or more .conda / .tar.bz2 archives into a channel.
 
@@ -572,78 +594,97 @@ async def upload_packages(
     Partial success is allowed: individual file errors are reported in
     the ``results`` array while successfully-stored files still land.
     The response is always 202 as long as the request was well-formed.
+
+    The body is read as it arrives, after the access checks, and access is
+    checked again before anything is published. If the body breaks off or
+    exceeds the limit, or access was withdrawn meanwhile, the archives not
+    published yet are discarded.
+    A large batch is published in groups, so earlier ones may be listed by
+    then; the error says how many.
     """
-    _ = name
     if channel.mirror_url:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="cannot upload to a mirror channel",
         )
-    if not files:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="no files uploaded",
-        )
-
     upload_cfg = get_settings().upload
-    # Cheap guard: sum the declared Content-Length values (via the
-    # SpooledTemporaryFile sizes populated by the multipart parser). If
-    # the aggregate already exceeds the request cap, reject before we
-    # touch disk. Individual-file limits are enforced during spooling.
-    declared_total = 0
-    for upload in files:
-        if upload.size is not None:
-            declared_total += upload.size
-    if declared_total > upload_cfg.max_total_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=(
-                f"request exceeds {upload_cfg.max_total_bytes // (1024 * 1024)} MiB "
-                f"aggregate upload limit"
-            ),
-        )
+    body = UploadBody(request, max_total_bytes=upload_cfg.max_total_bytes)
+    # Gives the connection back to the pool: the client decides how long the
+    # body takes. The session takes one again to publish; ``user`` and
+    # ``channel`` stay loaded, a commit doesn't expire them.
+    await session.commit()
 
     storage = get_storage()
     results: list[dict[str, Any]] = []
-    stored: list[StoredPackage] = []
+    # Staged and not published yet, each with its entry in ``results``.
+    pending: list[tuple[StagedPackage, dict[str, Any]]] = []
     running_total = 0
 
-    for upload in files:
-        filename = (upload.filename or "").strip()
-        entry: dict[str, Any] = {"filename": filename}
-        try:
-            remaining_total = upload_cfg.max_total_bytes - running_total
-            placed = await store_one_package(
-                upload,
-                channel,
-                storage,
-                filename,
-                entry,
-                max_file_bytes=upload_cfg.max_file_bytes,
-                max_total_bytes=remaining_total,
-            )
-            running_total += placed.size
-            stored.append(placed)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            # ValueError and PackageExists are the caller's problem (a bad
-            # archive, a name clash) and answered in the response; anything
-            # else is ours.
-            if not isinstance(exc, (ValueError, PackageExists)):
-                report_exception(exc, kind="upload", where="package upload")
-            entry.setdefault("status", "error")
-            entry["error"] = str(exc)
-        results.append(entry)
+    def _failed(entry: dict[str, Any], exc: Exception) -> None:
+        # ValueError and PackageExists are the caller's problem (a bad
+        # archive, a name clash) and answered in the response; anything
+        # else is ours.
+        if not isinstance(exc, (ValueError, PackageExists)):
+            report_exception(exc, kind="upload", where="package upload")
+        entry["status"] = "error"
+        entry["error"] = str(exc)
 
-    # Held through the commit: a reindex that ran between publishing and
-    # committing would insert these rows itself, and this commit would
-    # then fail on them.
-    async with channel_write_lock(session, channel.id):
-        if stored:
-            await publish_uploads(session, storage, channel, stored)
-        await record_uploads(session, user, channel, results)
-        await session.commit()
+    async def _publish_pending() -> None:
+        async def _record(_published: list[StagedPackage]) -> None:
+            for item, entry in pending:
+                if item.error is None:
+                    entry.update(item.outcome())
+                else:
+                    _failed(entry, item.error)
+            await record_uploads(session, user, channel, [entry for _, entry in pending])
+
+        # The client decided how long the body took; access may be withdrawn.
+        await recheck_channel_writer(request, name)
+        await publish_staged(
+            session, storage, channel, [item for item, _ in pending], before_commit=_record
+        )
+        pending.clear()
+
+    try:
+        async for part in body:
+            if part.name != "files":
+                continue
+            if isinstance(part, FieldPart):
+                raise not_a_file(part.value, "files", len(results))
+            filename = part.filename.strip()
+            entry: dict[str, Any] = {"filename": filename}
+            results.append(entry)
+            try:
+                item = await stage_one_package(
+                    part,
+                    channel,
+                    storage,
+                    filename,
+                    max_file_bytes=upload_cfg.max_file_bytes,
+                    max_total_bytes=upload_cfg.max_total_bytes - running_total,
+                )
+            except HTTPException:
+                raise  # The body itself is refused, not this file.
+            except Exception as exc:
+                _failed(entry, exc)
+                continue
+            running_total += item.package.size
+            pending.append((item, entry))
+            if sum(staged.memory for staged, _ in pending) >= MAX_STAGED_MEMORY:
+                await _publish_pending()
+        if not results:
+            raise missing_file("files")
+        if pending:
+            await _publish_pending()
+    except ChannelGone as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except HTTPException as exc:
+        if published := sum(1 for r in results if r.get("status") == "stored"):
+            exc.detail = f"{exc.detail}; {published} earlier file(s) are published"
+        raise
+    finally:
+        for item, _ in pending:
+            await item.staged.abort()
 
     log.info(
         "upload.batch",
@@ -1194,7 +1235,7 @@ async def _run_import_job(
                 async with sm() as s:
                     chan = await s.get(Channel, channel_id)
                     if chan is None or chan.name != channel_name:
-                        raise RuntimeError("channel disappeared")
+                        raise ChannelGone(f"channel {channel_name!r} was deleted")
                     written = await _import_one_package(
                         client=client,
                         upstream_url=upstream_url,
@@ -1234,7 +1275,7 @@ async def _run_import_job(
                     # The channel may have gone during the download, and
                     # its id to a new one.
                     if await _live_job(s, ImportJob, job_id, channel_name) is None:
-                        raise RuntimeError("channel disappeared")
+                        raise ChannelGone(f"channel {channel_name!r} was deleted")
                     await s.commit()
                 await _record_progress(entry=entry, ok=True, written=written)
             except Exception as exc:
@@ -1255,11 +1296,14 @@ async def _run_import_job(
         # the imported packages are stored but not listed, so a failure
         # here fails the job rather than reporting it completed.
         try:
-            await run_reindex_by_name(channel_name, get_storage())
+            outcome = await run_reindex_by_name(channel_name, get_storage())
         except Exception as exc:
             raise _ImportReindexFailed(
                 f"packages stored but reindex failed: {exc}; run reindex"
             ) from exc
+        if outcome is None:
+            log.info("import.channel_deleted", job_id=job_id, channel=channel_name)
+            return
         async with sm() as s:
             j = await _live_job(s, ImportJob, job_id, channel_name)
             if j is not None:
@@ -1519,6 +1563,10 @@ async def delete_package(
     prefix = channel.storage_prefix.strip("/")
     key = f"{prefix}/{subdir}/{filename}"
     async with channel_write_lock(session, channel.id):
+        try:
+            await require_channel(session, channel)
+        except ChannelGone as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         # The record goes first: an index entry for a file that is gone
         # breaks installs, while a file nothing lists is harmless.
         await remove_records(storage, prefix, subdir, [filename])
@@ -1754,7 +1802,7 @@ async def _run_about_backfill(*, job_id: int, channel_id: int, channel_name: str
         async with sm() as session:
             channel = await session.get(Channel, channel_id)
             if channel is None or channel.name != channel_name:
-                raise RuntimeError("channel disappeared")
+                raise ChannelGone(f"channel {channel_name!r} was deleted")
 
             async def _on_progress(stats: BackfillStats) -> None:
                 # Separate session: the batch runner owns `session` and
@@ -1824,8 +1872,5 @@ async def _reindex_background(channel_name: str, verify: bool = False) -> None:
     try:
         await run_reindex_by_name(channel_name, get_storage(), verify=verify)
     except Exception as exc:
-        if await channel_is_gone(channel_name):
-            log.info("reindex.channel_deleted", channel=channel_name)
-            return
         report_exception(exc, kind="reindex", where="reindex")
         log.exception("reindex.failed", channel=channel_name, error=str(exc))

@@ -17,6 +17,7 @@ metadata:
 spec:
   template:
     spec:
+      enableServiceLinks: false
       containers:
         - name: backup
           securityContext:
@@ -35,19 +36,33 @@ metadata:
   labels:
     {{- include "conda-server.labels" . | nindent 4 }}
 spec:
+  {{- if .Values.postgresql.enabled }}
   backupCommand: sh -c 'PGPASSWORD="$PGPASSWORD" pg_dump -h {{ include "conda-server.fullname" . }}-db -U conda-server -d conda-server --clean --if-exists'
+  {{- else }}
+  backupCommand: sh -c 'pg_dump --clean --if-exists --dbname="$DATABASE_URL"'
+  {{- end }}
   fileExtension: .sql
   pod:
     spec:
+      enableServiceLinks: false
+      {{- with .Values.hostAliases }}
+      hostAliases:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: db-dump
-          image: {{ .Values.postgresql.image }}
+          image: {{ .Values.k8up.image | default .Values.postgresql.image }}
           env:
-            - name: PGPASSWORD
+            - name: {{ ternary "PGPASSWORD" "DB_PASSWORD" .Values.postgresql.enabled }}
               valueFrom:
                 secretKeyRef:
                   name: {{ include "conda-server.secretName" . }}
                   key: {{ .Values.secretKeys.dbPassword }}
+                  optional: {{ not .Values.postgresql.enabled }}
+            {{- if not .Values.postgresql.enabled }}
+            - name: DATABASE_URL
+              value: {{ include "conda-server.libpqUrl" . | quote }}
+            {{- end }}
           command: [sleep, infinity]
           resources:
             requests: { cpu: 50m, memory: 128Mi }
@@ -78,7 +93,8 @@ spec:
       userSecretRef:
         name: {{ .Values.k8up.restCredentialsSecret }}
         key: REST_USER
-      passwordSecretRef:
+      # Spelt like this in k8up's API.
+      passwordSecretReg:
         name: {{ .Values.k8up.restCredentialsSecret }}
         key: REST_PASSWORD
   podConfigRef:
