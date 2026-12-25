@@ -42,6 +42,7 @@ pixi run -e dev frontend-build
 | `pixi run -e dev format` | `ruff format` over `src` and `tests` |
 | `pixi run -e dev typecheck` | mypy |
 | `pixi run -e dev frontend-lint` | ESLint over the SPA |
+| `pixi run -e dev frontend-test` | vitest unit tests: `frontend/src/**/*.test.ts` |
 | `pixi run -e dev e2e` | Playwright smoke tests: builds the SPA, starts a backend on :8001, runs `frontend/e2e/` |
 
 The e2e suite needs a browser once per machine: `pixi run -e dev e2e-install`.

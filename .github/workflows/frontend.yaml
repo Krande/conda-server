@@ -1,0 +1,61 @@
+name: Frontend
+
+# Lints, unit-tests, type-checks and builds the SPA, then runs the Playwright
+# smoke tests against that build, all in the `dev` pixi environment (it has
+# Node and the backend). One job on purpose: the checks take seconds, and a
+# second job would repeat the setup and the build. Independent of the other CI
+# workflows so it reports its own required status check.
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: prefix-dev/setup-pixi@v0.10.1
+        with:
+          environments: dev
+          locked: true
+
+      - name: Cache npm downloads and the Playwright browser
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.npm
+            ~/.cache/ms-playwright
+          key: frontend-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json') }}
+          restore-keys: frontend-${{ runner.os }}-
+
+      # Not `frontend-install`: `npm ci` fails if the lock file is out of date.
+      - run: pixi run -e dev npm ci
+        working-directory: frontend
+
+      - run: pixi run -e dev frontend-lint
+
+      - run: pixi run -e dev frontend-test
+
+      # tsc, then vite build
+      - run: pixi run -e dev frontend-build
+
+      # Skips the browser download when the cache has it.
+      - run: pixi run -e dev e2e-install
+
+      # --skip-deps: `e2e` depends on `frontend-build`, which ran above.
+      - run: pixi run -e dev --skip-deps e2e
+
+      - name: Upload Playwright traces
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-traces
+          path: frontend/test-results/
+          if-no-files-found: ignore
