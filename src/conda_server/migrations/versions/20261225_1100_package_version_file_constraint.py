@@ -11,8 +11,8 @@ rows are a copy of the index, so a reindex corrects what is left.
 Postgres locks the table for the time it takes to build the new index.
 
 Revision ID: e7b4a9d2c613
-Revises: c2f86d0b71e9
-Create Date: 2026-12-25 09:00:00.000000
+Revises: e5b13c7a9d42
+Create Date: 2026-12-25 11:00:00.000000
 
 """
 
@@ -24,7 +24,7 @@ from collections.abc import Sequence
 from alembic import context, op
 
 revision: str = "e7b4a9d2c613"
-down_revision: str | None = "c2f86d0b71e9"
+down_revision: str | None = "e5b13c7a9d42"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

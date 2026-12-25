@@ -17,7 +17,7 @@ from .test_foreign_keys import (  # noqa: F401 - fixture
     migrated,
 )
 
-BEFORE = "c2f86d0b71e9"
+BEFORE = "e5b13c7a9d42"
 AFTER = "e7b4a9d2c613"
 CONDA = "pkg-a-1.0-h0.conda"
 BZ2 = "pkg-a-1.0-h0.tar.bz2"
@@ -81,8 +81,8 @@ def seeded(migrated):  # noqa: F811
     command.upgrade(config, BEFORE)
     _execute(
         path,
-        "INSERT INTO channels (id, name, private, storage_prefix, mirror_cache_seconds)"
-        " VALUES (1, 'one', 0, 'one', 900)",
+        "INSERT INTO channels (id, name, private, storage_prefix, mirror_cache_seconds,"
+        " mirror_retention_days) VALUES (1, 'one', 0, 'one', 900, 30)",
         "INSERT INTO packages (id, channel_id, name) VALUES (1, 1, 'pkg-a'), (2, 1, 'pkg-b')",
     )
     texts = [
