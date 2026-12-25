@@ -24,6 +24,7 @@ export interface CreateChannelBody {
   private?: boolean;
   mirror_url?: string;
   mirror_cache_seconds?: number;
+  mirror_retention_days?: number | null;
 }
 
 export const channels = {
@@ -33,6 +34,11 @@ export const channels = {
     api<Channel>(`/channels/${encodeURIComponent(name)}`, { signal }),
   create: (body: CreateChannelBody) =>
     api<Channel>("/channels", { method: "POST", body }),
+  setRetention: (name: string, days: number | null) =>
+    api<Channel>(`/channels/${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      body: { mirror_retention_days: days },
+    }),
   remove: (name: string) =>
     api<void>(`/channels/${encodeURIComponent(name)}`, { method: "DELETE" }),
   reindex: (name: string) =>

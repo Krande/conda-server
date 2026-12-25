@@ -187,6 +187,16 @@ export function useCreateChannel() {
   });
 }
 
+export function useSetMirrorRetention() {
+  const qc = useQueryClient();
+  return useMutation<Channel, Error, { name: string; days: number | null }>({
+    mutationFn: ({ name, days }) => channels.setRetention(name, days),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: queryKeys.channels });
+    },
+  });
+}
+
 export function useDeleteChannel() {
   const qc = useQueryClient();
   return useMutation<void, Error, string>({

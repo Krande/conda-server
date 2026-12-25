@@ -65,7 +65,10 @@ export default function ChannelDetail() {
               {channel.mirror_url}
             </code>
             . Packages appear below as clients pull them through this server;
-            repodata refreshes every {channel.mirror_cache_seconds}s.
+            repodata refreshes every {channel.mirror_cache_seconds}s.{" "}
+            {channel.mirror_retention_days
+              ? `They are deleted ${channel.mirror_retention_days} days after they were fetched, and fetched again when needed.`
+              : "They are kept for good."}
           </div>
         )}
       </div>

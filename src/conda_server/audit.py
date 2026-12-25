@@ -25,6 +25,7 @@ ACTIONS = frozenset(
     {
         "channel.create",
         "channel.delete",
+        "channel.update",
         "channel.reindex",
         "channel.backfill_about",
         "package.upload",
