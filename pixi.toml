@@ -82,6 +82,7 @@ frontend-install = { cmd = "npm install", cwd = "frontend", description = "Insta
 frontend-dev = { cmd = "npm run dev", cwd = "frontend", description = "Run Vite dev server (proxies /api to backend on :8000)" }
 frontend-build = { cmd = "npm run build", cwd = "frontend", description = "Build the SPA into frontend/dist" }
 frontend-lint = { cmd = "npm run lint", cwd = "frontend", description = "Lint the frontend" }
+frontend-test = { cmd = "npm run test", cwd = "frontend", description = "Run the frontend unit tests" }
 
 # End-to-end tests. `e2e-server` is launched by Playwright's webServer
 # config (see frontend/playwright.config.ts); don't call it directly.
