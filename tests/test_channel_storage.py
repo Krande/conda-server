@@ -18,10 +18,8 @@ import pytest_asyncio
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from conda_server import channel_storage, cleanup
-from conda_server import db as db_module
 from conda_server import storage as storage_module
 from conda_server.channel_storage import (
     PREFIX_LOCK_NAMESPACE,
@@ -32,7 +30,7 @@ from conda_server.channel_storage import (
     warn_about_overlapping_prefixes,
 )
 from conda_server.config import StorageSettings, get_settings, reset_settings
-from conda_server.db import Base, get_sessionmaker
+from conda_server.db import Base, configure_engine, dispose_engine, get_sessionmaker
 from conda_server.models import Channel, ChannelStorageWipe, User
 from conda_server.publish import ADVISORY_LOCK_NAMESPACE
 from conda_server.storage import build_storage
@@ -64,17 +62,14 @@ def _fresh_locks(monkeypatch):
 
 
 @pytest_asyncio.fixture
-async def file_database(app, tmp_path, monkeypatch):
+async def file_database(app, tmp_path):
     """A SQLite file, so that each session has a connection of its own."""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'db.sqlite'}")
+    await dispose_engine()
+    engine = configure_engine(f"sqlite+aiosqlite:///{tmp_path / 'db.sqlite'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    monkeypatch.setattr(db_module, "_engine", engine)
-    monkeypatch.setattr(
-        db_module, "_sessionmaker", async_sessionmaker(engine, expire_on_commit=False)
-    )
     yield
-    await engine.dispose()
+    await dispose_engine()
 
 
 @pytest.fixture
