@@ -1,50 +1,28 @@
 import { useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "./ui/Button";
 import { Card, CardBody, CardHeader } from "./ui/Card";
-import { queryKeys } from "@/lib/queries";
-import { API_BASE } from "@/config";
+import { ApiError, type UploadProgress } from "@/lib/http";
+import { useUploadPackages } from "@/lib/queries";
 import type { Channel } from "@/lib/types";
 
-interface PerFileResult {
-  filename: string;
-  status?: "stored" | "error";
-  subdir?: string;
-  size?: number;
-  name?: string;
-  version?: string;
-  build?: string;
-  error?: string;
-}
-
-type Phase = "idle" | "uploading" | "done" | "error";
-
-interface UploadState {
-  phase: Phase;
-  loaded: number;
-  total: number;
-  message?: string;
-  results?: PerFileResult[];
-}
-
-const INITIAL_STATE: UploadState = { phase: "idle", loaded: 0, total: 0 };
-
 /**
- * Admin-only multi-file uploader for a non-mirror channel. Sends every
- * selected file under the same ``files`` form field; the backend extracts
- * each archive's subdir via rattler and files them into storage
- * accordingly — the user doesn't pick a subdir.
+ * Multi-file uploader for a non-mirror channel, for those who may write to
+ * it. Sends every selected file under the same ``files`` form field; the
+ * backend extracts each archive's subdir via rattler and files them into
+ * storage accordingly — the user doesn't pick a subdir.
  *
  * Progress is aggregate across the whole request (XHR only exposes a
  * single ProgressEvent stream per upload). Per-file outcomes come back in
  * the JSON response and render as a status list below the dropzone.
+ *
+ * Leaving the page doesn't stop an upload; its outcome is then not shown.
  */
 export function UploadPackageCard({ channel }: { channel: Channel }) {
-  const qc = useQueryClient();
-
   const [files, setFiles] = useState<File[]>([]);
   const [dragging, setDragging] = useState(false);
-  const [state, setState] = useState<UploadState>(INITIAL_STATE);
+  const [progress, setProgress] = useState<UploadProgress>({ loaded: 0, total: 0 });
+  const upload = useUploadPackages(channel.name);
+  const uploading = upload.isPending;
   const inputRef = useRef<HTMLInputElement>(null);
 
   const canWrite =
@@ -55,19 +33,20 @@ export function UploadPackageCard({ channel }: { channel: Channel }) {
 
   const reset = () => {
     setFiles([]);
-    setState(INITIAL_STATE);
+    upload.reset();
     if (inputRef.current) inputRef.current.value = "";
   };
 
   const addFiles = (incoming: FileList | File[] | null) => {
-    if (!incoming) return;
+    // A drop still arrives while the file input is disabled.
+    if (!incoming || uploading) return;
     const arr = Array.from(incoming);
-    setFiles((prev) => {
-      const seen = new Set(prev.map((f) => f.name));
-      // Dedup by name — most browsers let you re-add the same file.
-      return [...prev, ...arr.filter((f) => !seen.has(f.name))];
-    });
-    setState(INITIAL_STATE);
+    // One file per name. The last one chosen counts: its content may have
+    // changed since.
+    setFiles((prev) => [
+      ...new Map([...prev, ...arr].map((f) => [f.name, f])).values(),
+    ]);
+    upload.reset();
   };
 
   const removeFile = (name: string) => {
@@ -76,81 +55,31 @@ export function UploadPackageCard({ channel }: { channel: Channel }) {
 
   const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
 
-  const upload = () => {
+  const start = () => {
     if (files.length === 0) return;
-    const form = new FormData();
-    for (const f of files) form.append("files", f, f.name);
-
-    setState({ phase: "uploading", loaded: 0, total: totalBytes });
-
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${API_BASE}/channels/${encodeURIComponent(channel.name)}/packages`);
-    xhr.withCredentials = true;
-
-    xhr.upload.addEventListener("progress", (e) => {
-      if (e.lengthComputable) {
-        setState((s) => ({ ...s, loaded: e.loaded, total: e.total }));
-      }
-    });
-
-    xhr.addEventListener("load", () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        let results: PerFileResult[] = [];
-        try {
-          const parsed = JSON.parse(xhr.responseText);
-          results = Array.isArray(parsed?.results) ? parsed.results : [];
-        } catch {
-          // Response wasn't JSON — stay generic.
-        }
-        const anyError = results.some((r) => r.status === "error");
-        const anyStored = results.some((r) => r.status === "stored");
-        setState({
-          phase: anyStored && !anyError ? "done" : anyError && anyStored ? "done" : "error",
-          loaded: totalBytes,
-          total: totalBytes,
-          results,
-          message: anyError && !anyStored ? "All uploads failed." : undefined,
-        });
-        if (anyStored) {
-          qc.invalidateQueries({ queryKey: queryKeys.packages(channel.name) });
-        }
-      } else {
-        let detail = xhr.statusText;
-        try {
-          const parsed = JSON.parse(xhr.responseText);
-          if (typeof parsed?.detail === "string") detail = parsed.detail;
-        } catch {
-          // not JSON
-        }
-        setState({
-          phase: "error",
-          loaded: 0,
-          total: totalBytes,
-          message: `${xhr.status}: ${detail}`,
-        });
-      }
-    });
-
-    xhr.addEventListener("error", () =>
-      setState({ phase: "error", loaded: 0, total: totalBytes, message: "network error" }),
-    );
-    xhr.addEventListener("abort", () =>
-      setState({ phase: "error", loaded: 0, total: totalBytes, message: "upload aborted" }),
-    );
-
-    xhr.send(form);
+    setProgress({ loaded: 0, total: totalBytes });
+    upload.mutate({ files, onProgress: setProgress });
   };
 
-  const pct = state.total > 0 ? Math.min(100, Math.round((state.loaded / state.total) * 100)) : 0;
+  const results = upload.data;
+  const message = upload.error
+    ? upload.error instanceof ApiError
+      ? `${upload.error.status}: ${upload.error.detail}`
+      : upload.error.message
+    : results && !results.some((r) => r.status === "stored")
+      ? "All uploads failed."
+      : undefined;
+
+  const pct = progress.total > 0 ? Math.min(100, Math.round((progress.loaded / progress.total) * 100)) : 0;
 
   return (
     <Card>
       <CardHeader>
         <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Upload packages</h2>
         <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
-          Admin-only. Drop one or more <code>.conda</code> / <code>.tar.bz2</code> files — the
-          subdir is read from each archive&apos;s <code>info/index.json</code>. A background
-          reindex runs once after any file lands.
+          For writers, owners and admins. Drop one or more <code>.conda</code> /{" "}
+          <code>.tar.bz2</code> files — the subdir is read from each archive&apos;s{" "}
+          <code>info/index.json</code>. Stored packages are listed right away.
         </p>
       </CardHeader>
       <CardBody className="space-y-4">
@@ -179,9 +108,14 @@ export function UploadPackageCard({ channel }: { channel: Channel }) {
             ref={inputRef}
             type="file"
             multiple
+            disabled={uploading}
             accept=".conda,.tar.bz2"
             className="hidden"
-            onChange={(e) => addFiles(e.target.files)}
+            onChange={(e) => {
+              addFiles(e.target.files);
+              // Otherwise choosing the same file again raises no event.
+              e.target.value = "";
+            }}
           />
           <span className="font-medium">Drop packages here</span>
           <span className="mt-1 text-xs">or click to choose files</span>
@@ -201,7 +135,7 @@ export function UploadPackageCard({ channel }: { channel: Channel }) {
                 <button
                   type="button"
                   onClick={() => removeFile(f.name)}
-                  disabled={state.phase === "uploading"}
+                  disabled={uploading}
                   className="shrink-0 cursor-pointer text-slate-400 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-500 dark:hover:text-red-400"
                   aria-label={`Remove ${f.name}`}
                 >
@@ -218,24 +152,24 @@ export function UploadPackageCard({ channel }: { channel: Channel }) {
         <div className="flex gap-2">
           <Button
             variant="primary"
-            disabled={files.length === 0 || state.phase === "uploading"}
-            loading={state.phase === "uploading"}
-            onClick={upload}
+            disabled={files.length === 0 || uploading}
+            loading={uploading}
+            onClick={start}
           >
             Upload {files.length > 0 ? `(${files.length})` : ""}
           </Button>
-          {(files.length > 0 || state.phase !== "idle") && (
+          {(files.length > 0 || !upload.isIdle) && (
             <Button
               variant="secondary"
               onClick={reset}
-              disabled={state.phase === "uploading"}
+              disabled={uploading}
             >
               Clear
             </Button>
           )}
         </div>
 
-        {state.phase === "uploading" && (
+        {uploading && (
           <div>
             <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
               <div
@@ -244,14 +178,14 @@ export function UploadPackageCard({ channel }: { channel: Channel }) {
               />
             </div>
             <div className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-              {pct}% — {(state.loaded / (1024 * 1024)).toFixed(1)} / {(state.total / (1024 * 1024)).toFixed(1)} MB
+              {pct}% — {(progress.loaded / (1024 * 1024)).toFixed(1)} / {(progress.total / (1024 * 1024)).toFixed(1)} MB
             </div>
           </div>
         )}
 
-        {state.results && state.results.length > 0 && (
+        {results && (
           <div className="divide-y divide-slate-100 rounded-md border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
-            {state.results.map((r) => (
+            {results.map((r) => (
               <div key={r.filename} className="flex items-start justify-between gap-3 px-3 py-2 text-xs">
                 <div className="min-w-0">
                   <div className="truncate font-mono text-slate-800 dark:text-slate-200">{r.filename}</div>
@@ -260,7 +194,7 @@ export function UploadPackageCard({ channel }: { channel: Channel }) {
                       → <code>{r.subdir}</code> · {r.name} {r.version}
                     </div>
                   ) : (
-                    <div className="text-red-700 dark:text-red-400">{r.error}</div>
+                    <div className="text-red-700 dark:text-red-400">{r.error ?? "The server gave no reason."}</div>
                   )}
                 </div>
                 <span
@@ -277,9 +211,9 @@ export function UploadPackageCard({ channel }: { channel: Channel }) {
           </div>
         )}
 
-        {state.phase === "error" && state.message && (
+        {message && (
           <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
-            {state.message}
+            {message}
           </div>
         )}
       </CardBody>

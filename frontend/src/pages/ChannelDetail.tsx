@@ -124,7 +124,7 @@ export default function ChannelDetail() {
       {/* Contributor actions — visible to writers+, so they stay out in the
           open rather than behind the admin disclosure. Both self-hide for
           mirror channels and for readers. */}
-      <UploadPackageCard channel={channel} />
+      <UploadPackageCard key={channel.name} channel={channel} />
 
       <ImportFromUpstreamCard channel={channel} />
 
