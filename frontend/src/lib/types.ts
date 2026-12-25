@@ -19,6 +19,8 @@ export interface Channel {
   storage_prefix: string;
   mirror_url: string | null;
   mirror_cache_seconds: number;
+  // Days a mirror keeps a fetched package; null keeps it for good.
+  mirror_retention_days: number | null;
   // Caller's effective permission on the channel. null = no access
   // (shouldn't appear in responses — we filter listings first, and
   // visible_channel_or_404 returns 404 rather than a null-role row).
