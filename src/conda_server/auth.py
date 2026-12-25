@@ -13,6 +13,7 @@ from conda_server.config import DEFAULT_SESSION_SECRET, AuthSettings, get_settin
 from conda_server.db import SessionDep
 from conda_server.logging import get_logger
 from conda_server.models import ApiKey, Channel, ChannelMember, User
+from conda_server.token_use import note_token_use
 
 log = get_logger(__name__)
 
@@ -57,7 +58,10 @@ async def current_user_optional(request: Request, session: SessionDep) -> User |
         result = await session.execute(select(ApiKey).where(ApiKey.key_hash == hash_token(token)))
         api_key = result.scalar_one_or_none()
         if api_key is not None and not _is_expired(api_key):
-            return await session.get(User, api_key.user_id)
+            user = await session.get(User, api_key.user_id)
+            if user is not None:
+                note_token_use(api_key)
+            return user
 
     subject = request.session.get("sub") if _has_session(request) else None
     if subject:
