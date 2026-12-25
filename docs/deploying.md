@@ -247,6 +247,22 @@ One day is well past any legitimate import duration. The app does **not**
 look for multiparts left by an earlier process — the bucket-level rule is
 a one-time config that survives pod restarts.
 
+## Space used by mirror channels
+
+A mirror channel keeps every package it has fetched. To limit that, set a
+retention in days: when creating the channel, on its page under *Admin
+actions*, or with `PATCH /api/channels/<name>` and
+`{"mirror_retention_days": 90}` (`null` keeps packages for good, which is the
+default).
+
+- Once a day, and at startup, the API deletes the packages and index shards
+  that were fetched longer ago than that. It goes by when a file was fetched,
+  not by when it was last used; what is needed again is fetched again.
+- A package that the upstream has removed in the meantime can't be fetched
+  again. Keep packages for good if the mirror is also your archive.
+- A channel whose storage prefix overlaps another channel's is skipped, with
+  the warning `mirror.prune_skipped` in the log.
+
 ## rustls, system CA bundles, and SSL_CERT_FILE
 
 obstore (our S3 client) uses rustls, which reads system CA bundles from

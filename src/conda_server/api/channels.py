@@ -117,6 +117,19 @@ class ChannelIn(BaseModel):
         description="Upstream channel URL for proxy/cache mode, e.g. https://conda.anaconda.org/conda-forge",
     )
     mirror_cache_seconds: int = Field(default=900, ge=0, le=86400)
+    mirror_retention_days: int | None = Field(
+        default=None,
+        ge=1,
+        le=3650,
+        description="Mirror channels: days a fetched package is kept; null keeps it for good",
+    )
+
+
+class ChannelPatch(BaseModel):
+    # Required, so that an empty body can't switch the retention off.
+    mirror_retention_days: int | None = Field(ge=1, le=3650)
+
+    model_config = {"extra": "forbid"}
 
 
 class ChannelOut(BaseModel):
@@ -127,6 +140,7 @@ class ChannelOut(BaseModel):
     storage_prefix: str
     mirror_url: str | None
     mirror_cache_seconds: int
+    mirror_retention_days: int | None
     # Caller's effective permission on this channel: reader | writer | owner
     # | admin | None. Lets the frontend render action buttons without a
     # second round-trip. None means the caller can't see this row, which
@@ -163,6 +177,7 @@ def _channel_out(channel: Channel, my_role: str | None) -> ChannelOut:
         storage_prefix=channel.storage_prefix,
         mirror_url=channel.mirror_url,
         mirror_cache_seconds=channel.mirror_cache_seconds,
+        mirror_retention_days=channel.mirror_retention_days,
         my_role=my_role,
     )
 
@@ -240,6 +255,7 @@ async def create_channel(
             storage_prefix=storage_prefix,
             mirror_url=payload.mirror_url.rstrip("/") if payload.mirror_url else None,
             mirror_cache_seconds=payload.mirror_cache_seconds,
+            mirror_retention_days=payload.mirror_retention_days if payload.mirror_url else None,
         )
         session.add(channel)
         await session.flush()
@@ -269,6 +285,38 @@ async def get_channel(
     channel = await visible_channel_or_404(session, name, user)
     level = await channel_access_level(session, channel, user)
     return _channel_out(channel, my_role=level)
+
+
+@router.patch("/{name}", response_model=ChannelOut)
+async def update_channel(
+    name: str,
+    payload: ChannelPatch,
+    session: SessionDep,
+    user: Annotated[User, Depends(current_user)],
+    channel: Annotated[Channel, Depends(require_channel_owner)],
+) -> ChannelOut:
+    """Change how long a mirror channel keeps the packages it has fetched."""
+    _ = name
+    if not channel.mirror_url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="only a mirror channel has a retention: its packages can be fetched again",
+        )
+    previous = channel.mirror_retention_days
+    channel.mirror_retention_days = payload.mirror_retention_days
+    await audit.record(
+        session,
+        user,
+        "channel.update",
+        channel_name=channel.name,
+        meta={
+            "from_mirror_retention_days": previous,
+            "to_mirror_retention_days": payload.mirror_retention_days,
+        },
+    )
+    await session.commit()
+    await session.refresh(channel)
+    return _channel_out(channel, my_role=await channel_access_level(session, channel, user))
 
 
 @router.delete("/{name}", status_code=status.HTTP_204_NO_CONTENT)
