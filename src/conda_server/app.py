@@ -34,6 +34,7 @@ from conda_server.issue_report.middleware import FailureReportMiddleware
 from conda_server.issue_report.reporter import reporter
 from conda_server.logging import configure_logging
 from conda_server.metrics import metrics_endpoint
+from conda_server.token_use import stop_recording
 
 
 @asynccontextmanager
@@ -50,6 +51,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             with suppress(asyncio.CancelledError):
                 await task
         await upstream_client.shutdown()
+        await stop_recording()
         await dispose_engine()
 
 
