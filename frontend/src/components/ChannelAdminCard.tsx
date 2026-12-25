@@ -16,7 +16,8 @@ import type { Channel } from "@/lib/types";
 /**
  * Card shown on the ChannelDetail page for owners + server-admins.
  * Writers can upload via the upload card but need owner+ to trigger a
- * manual reindex or delete the channel entirely.
+ * manual reindex or delete the channel entirely. A mirror offers
+ * its retention in place of the reindex and the backfill.
  */
 export function ChannelAdminCard({ channel }: { channel: Channel }) {
   const reindex = useReindexChannel();
@@ -28,6 +29,8 @@ export function ChannelAdminCard({ channel }: { channel: Channel }) {
 
   const canManage = channel.my_role === "owner" || channel.my_role === "admin";
   if (!canManage) return null;
+
+  const mirror = Boolean(channel.mirror_url);
 
   const handleReindex = async () => {
     setReindexTriggered(false);
@@ -47,29 +50,32 @@ export function ChannelAdminCard({ channel }: { channel: Channel }) {
         <h2 className="text-sm font-semibold text-amber-900 dark:text-amber-200">Admin actions</h2>
       </CardHeader>
       <CardBody className="space-y-5">
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <div className="text-sm font-medium text-slate-900 dark:text-slate-100">Reindex</div>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                Scan object storage and regenerate <code>repodata.json</code>. Runs in the background.
-              </p>
+        {/* A mirror's index is its upstream's; the server refuses to rebuild it. */}
+        {!mirror && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-medium text-slate-900 dark:text-slate-100">Reindex</div>
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  Scan object storage and regenerate <code>repodata.json</code>. Runs in the background.
+                </p>
+              </div>
+              <Button variant="secondary" onClick={handleReindex} loading={reindex.isPending}>
+                Reindex
+              </Button>
             </div>
-            <Button variant="secondary" onClick={handleReindex} loading={reindex.isPending}>
-              Reindex
-            </Button>
+            {reindexTriggered && (
+              <div className="rounded border border-brand-300 bg-brand-50 px-3 py-2 text-xs text-brand-900 dark:border-brand-700/60 dark:bg-brand-500/10 dark:text-brand-200">
+                Reindex queued. Check the server logs or refresh package list to see progress.
+              </div>
+            )}
+            {reindex.error && <ErrorState error={reindex.error} />}
           </div>
-          {reindexTriggered && (
-            <div className="rounded border border-brand-300 bg-brand-50 px-3 py-2 text-xs text-brand-900 dark:border-brand-700/60 dark:bg-brand-500/10 dark:text-brand-200">
-              Reindex queued. Check the server logs or refresh package list to see progress.
-            </div>
-          )}
-          {reindex.error && <ErrorState error={reindex.error} />}
-        </div>
+        )}
 
-        {channel.mirror_url && <MirrorRetentionSection channel={channel} />}
+        {mirror && <MirrorRetentionSection channel={channel} />}
 
-        <BackfillAboutSection channelName={channel.name} mirror={Boolean(channel.mirror_url)} />
+        <BackfillAboutSection channelName={channel.name} mirror={mirror} />
 
         <div className="space-y-2 border-t border-amber-200 pt-4 dark:border-amber-900/60">
           <div>
@@ -198,7 +204,10 @@ function BackfillAboutSection({
   );
 }
 
-/** How long a mirror keeps the packages it has fetched. */
+/**
+ * How long a mirror keeps the packages it has fetched. The first section of
+ * a mirror's card, so it has no line above it.
+ */
 function MirrorRetentionSection({ channel }: { channel: Channel }) {
   const save = useSetMirrorRetention();
   const saved = channel.mirror_retention_days?.toString() ?? "";
@@ -210,10 +219,7 @@ function MirrorRetentionSection({ channel }: { channel: Channel }) {
   };
 
   return (
-    <form
-      onSubmit={handleSave}
-      className="space-y-2 border-t border-amber-200 pt-4 dark:border-amber-900/60"
-    >
+    <form onSubmit={handleSave} className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <label htmlFor="mirror-retention" className="min-w-0 flex-1">
           <span className="block text-sm font-medium text-slate-900 dark:text-slate-100">

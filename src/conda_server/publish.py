@@ -9,6 +9,13 @@ writes back an index without that upload, and then deletes its row
 because the index no longer lists it. Taking :func:`channel_write_lock`
 around every such read-modify-write is what makes them safe to overlap.
 
+An archive becomes visible at its key under the same lock, because the
+record describes its bytes: written outside, the bytes of one upload could
+end up under the record of another. :func:`publish_staged` does it all in
+one hold. Only the transfer to storage happens before, into an object
+nothing can see yet (:func:`stage_one_package`), so a slow client or a
+large archive does not keep other writers waiting.
+
 Nothing here depends on the web framework, so the CLI reindex goes
 through the same lock and the same metrics as the server does.
 """
@@ -21,7 +28,7 @@ import datetime as _dt
 import hashlib
 import os
 import tempfile
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -45,7 +52,7 @@ from conda_server.metrics import REINDEX_DURATION, REINDEX_RUNS, UPLOAD_BYTES, U
 from conda_server.mirror_listing import parse_conda_filename
 from conda_server.models import Channel
 from conda_server.package_about import PackageAbout, read_package_about
-from conda_server.storage import Storage
+from conda_server.storage import WRITER_MEMORY, StagedObject, Storage
 
 log = get_logger(__name__)
 
@@ -61,6 +68,15 @@ VALID_SUBDIRS = {
 
 # 1 MiB — balances write-call overhead against peak memory per upload.
 UPLOAD_CHUNK = 1 * 1024 * 1024
+
+#: A batch is published once the archives staged for it may keep this much
+#: in memory (see ``StagedPackage.memory``). Several hundred small archives
+#: fit, so their batch rewrites each index once; large ones go in pairs.
+MAX_STAGED_MEMORY = 64 * 1024 * 1024
+
+#: Objects made visible at once. The channel lock is held meanwhile, and a
+#: small archive's bytes are only sent then.
+_PUBLISH_CONCURRENCY = 8
 
 #: First half of the two-key Postgres advisory lock taken per channel, so
 #: these locks cannot collide with advisory locks taken by anything else
@@ -102,7 +118,7 @@ async def channel_write_lock(session: AsyncSession, channel_id: int) -> AsyncIte
 
 
 class Readable(Protocol):
-    """What :func:`store_one_package` needs from an upload: chunked reads."""
+    """What :func:`stage_one_package` needs from an upload: chunked reads."""
 
     async def read(self, size: int = -1) -> bytes: ...
 
@@ -111,9 +127,17 @@ class PackageExists(Exception):
     """An upload that may not replace would have overwritten an archive."""
 
 
+class ChannelGone(Exception):
+    """The channel was deleted while work for it waited or ran."""
+
+
+class MirrorChannel(Exception):
+    """A mirror was asked for something only a channel with its own index can do."""
+
+
 @dataclass(frozen=True)
 class StoredPackage:
-    """One archive that reached object storage, and what publishing it needs.
+    """One archive on its way into the index, and what publishing it needs.
 
     Everything here is read from the spooled file while it is still on
     disk, because that is the only moment the bytes are local. Doing it
@@ -129,23 +153,61 @@ class StoredPackage:
     about: PackageAbout
 
 
-async def store_one_package(
+@dataclass(eq=False)
+class StagedPackage:
+    """An archive whose bytes are in storage but not visible at ``key`` yet.
+
+    :func:`publish_staged` settles it and fills in the outcome.
+    """
+
+    package: StoredPackage
+    key: str
+    staged: StagedObject
+    #: False: an archive already at the key is an error, not replaced.
+    replace: bool
+    name: str
+    version: str
+    build: str
+    #: Whether an archive was at the key before.
+    replaced: bool = False
+    #: Why this one was not published; ``None`` if it was.
+    error: Exception | None = None
+
+    @property
+    def memory(self) -> int:
+        """Most its writer may keep in memory until this is settled."""
+        return min(self.staged.size, WRITER_MEMORY)
+
+    def outcome(self) -> dict[str, Any]:
+        """The response fields of a published archive."""
+        return {
+            "status": "stored",
+            "subdir": self.package.subdir,
+            "size": self.package.size,
+            "name": self.name,
+            "version": self.version,
+            "build": self.build,
+            "replaced": self.replaced,
+        }
+
+
+async def stage_one_package(
     upload: Readable,
     channel: Channel,
-    storage,
+    storage: Storage,
     filename: str,
-    entry: dict[str, Any],
     *,
     max_file_bytes: int,
     max_total_bytes: int,
     replace: bool = True,
     expected_sha256: str | None = None,
-) -> StoredPackage:
+) -> StagedPackage:
     """Spool upload → temp file → read metadata via rattler → stream into storage.
 
-    Side-effect: mutates ``entry`` with the outcome (status, subdir,
-    size) for the response body. The temp file is always cleaned up, and
-    only one exists at a time.
+    The archive is not visible afterwards: pass the result to
+    :func:`publish_staged`, or abort ``staged``. Call this without the
+    channel lock, it takes as long as the transfer. The temp file is
+    always cleaned up, and only one exists at a time.
 
     Hashes are computed during the spool rather than by re-reading the
     file: repodata records carry sha256 and md5, the bytes are already
@@ -156,10 +218,11 @@ async def store_one_package(
     ``max_total_bytes`` as the remaining budget within the batch. Whichever
     fires first aborts the spool before the tmpfile grows further.
 
-    ``replace=False`` raises :class:`PackageExists` instead of overwriting
-    an archive already at the key, and ``expected_sha256`` rejects bytes
-    that don't match the client's declared digest. Both are checked before
-    anything is written to storage.
+    ``replace=False`` refuses to overwrite an archive already at the key.
+    :func:`publish_staged` decides that; raising :class:`PackageExists`
+    here only saves the transfer when the archive is there already.
+    ``expected_sha256`` rejects bytes that don't match the client's
+    declared digest, before anything is written to storage.
     """
     if "/" in filename or ".." in filename or not filename:
         raise ValueError("invalid filename")
@@ -221,18 +284,11 @@ async def store_one_package(
                         break
                     yield c
 
-        # Whether this key is already taken decides nothing about
-        # acceptance — a re-upload replaces — but it is worth reporting.
-        # CI that rebuilds a package under a stable version+build-string
-        # replaces the artifact on every run, and the operator reading
-        # the response should be able to tell that apart from a first
-        # publish without diffing the channel.
-        previous = await storage.head(key)
-        if previous is not None and not replace:
-            raise PackageExists(f"{subdir}/{filename} already exists in {channel.name}")
+        if not replace and await storage.head(key) is not None:
+            raise _exists_error(channel, subdir, filename)
 
         content_type = "application/x-conda" if filename.endswith(".conda") else "application/x-tar"
-        written = await storage.put_stream(
+        staged = await storage.stage_stream(
             key,
             _chunks(),
             content_type=content_type,
@@ -243,41 +299,129 @@ async def store_one_package(
             # object is published, so an archive already at the key stays.
             expected_size=spooled,
         )
-
-        UPLOADS_TOTAL.labels(channel=channel.name, subdir=subdir).inc()
-        UPLOAD_BYTES.labels(channel=channel.name).inc(written)
-
-        entry.update(
-            {
-                "status": "stored",
-                "subdir": subdir,
-                "size": written,
-                "name": package_name_str(index.name),
-                "version": str(index.version),
-                "build": index.build,
-                "replaced": previous is not None,
-            }
-        )
-        return StoredPackage(
-            subdir=subdir,
-            filename=filename,
-            size=written,
-            record=repodata_entry(
-                index=index,
-                filename=filename,
-                size=written,
-                sha256=sha.hexdigest(),
-                md5=md5.hexdigest(),
-            ),
-            # Free here and expensive later: the archive is on local disk
-            # for exactly this long, and reading about.json now is what
-            # spares the backfill sweep from fetching it back out of
-            # object storage to render a homepage link.
-            about=read_package_about(tmp_path),
-        )
+        try:
+            return StagedPackage(
+                package=StoredPackage(
+                    subdir=subdir,
+                    filename=filename,
+                    size=spooled,
+                    record=repodata_entry(
+                        index=index,
+                        filename=filename,
+                        size=spooled,
+                        sha256=sha.hexdigest(),
+                        md5=md5.hexdigest(),
+                    ),
+                    # Free here and expensive later: the archive is on local
+                    # disk for exactly this long, and reading about.json now
+                    # is what spares the backfill sweep from fetching it back
+                    # out of object storage to render a homepage link.
+                    about=read_package_about(tmp_path),
+                ),
+                key=key,
+                staged=staged,
+                replace=replace,
+                name=package_name_str(index.name),
+                version=str(index.version),
+                build=index.build,
+            )
+        except BaseException:
+            await staged.abort()
+            raise
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
+
+
+def _exists_error(channel: Channel, subdir: str, filename: str) -> PackageExists:
+    return PackageExists(f"{subdir}/{filename} already exists in {channel.name}")
+
+
+async def publish_staged(
+    session: AsyncSession,
+    storage: Storage,
+    channel: Channel,
+    items: Sequence[StagedPackage],
+    *,
+    before_commit: Callable[[list[StagedPackage]], Awaitable[None]],
+) -> None:
+    """Publish staged archives and commit, in one hold of the channel lock.
+
+    One file's failure is not the others': it is left in ``item.error``
+    and the rest is published. ``before_commit`` gets the published ones,
+    under the lock, to add rows of its own to the same transaction. Raises
+    :class:`ChannelGone` if the channel was deleted meanwhile; its prefix
+    is being cleared, or belongs to another channel by now. Whatever
+    happens, no item is left unfinished.
+
+    A failure after the archives became visible (the index write, the
+    commit, a crash) leaves them stored under an index that lacks them or
+    lists the ones they replaced. A reindex repairs that, with ``verify``
+    if a replaced archive has the size of the old one.
+    """
+    try:
+        async with channel_write_lock(session, channel.id):
+            await require_channel(session, channel)
+            await _make_visible(storage, channel, items)
+            published = [item for item in items if item.error is None]
+            if published:
+                await publish_uploads(
+                    session, storage, channel, [item.package for item in published]
+                )
+            await before_commit(published)
+            await session.commit()
+    except BaseException:
+        # Ends the transaction, and with it the Postgres lock, now rather
+        # than when the request is torn down.
+        await session.rollback()
+        raise
+    finally:
+        for item in items:
+            await item.staged.abort()
+
+    for item in published:
+        UPLOADS_TOTAL.labels(channel=channel.name, subdir=item.package.subdir).inc()
+        UPLOAD_BYTES.labels(channel=channel.name).inc(item.package.size)
+
+
+async def require_channel(session: AsyncSession, channel: Channel) -> None:
+    """Raise :class:`ChannelGone` unless ``channel`` still exists.
+
+    Deleting a channel takes its write lock, so the answer holds as long
+    as the caller has the lock. More than the id is compared because
+    SQLite gives the id of a deleted row to the next one.
+    """
+    columns = (Channel.name, Channel.storage_prefix, Channel.created_at)
+    row = (await session.execute(select(*columns).where(Channel.id == channel.id))).one_or_none()
+    if row is None or tuple(row) != (channel.name, channel.storage_prefix, channel.created_at):
+        raise ChannelGone(f"channel {channel.name!r} was deleted")
+
+
+async def _make_visible(storage: Storage, channel: Channel, items: Sequence[StagedPackage]) -> None:
+    """Publish the objects, or set ``item.error``. The caller holds the lock."""
+    # The same file twice in one batch goes in order: the last one stays,
+    # in storage as in the index, and reports that it replaced the first.
+    by_key: dict[str, list[StagedPackage]] = {}
+    for item in items:
+        by_key.setdefault(item.key, []).append(item)
+    limit = asyncio.Semaphore(_PUBLISH_CONCURRENCY)
+
+    async def _publish_in_order(same_key: list[StagedPackage]) -> None:
+        async with limit:
+            for item in same_key:
+                try:
+                    # A re-upload replaces, which is worth reporting: CI
+                    # that rebuilds a package under a stable version and
+                    # build string does it on every run, and the response
+                    # should tell that apart from a first publish.
+                    item.replaced = await storage.head(item.key) is not None
+                    if item.replaced and not item.replace:
+                        raise _exists_error(channel, item.package.subdir, item.package.filename)
+                    await item.staged.publish()
+                except Exception as exc:
+                    item.error = exc
+
+    await asyncio.gather(*(_publish_in_order(same_key) for same_key in by_key.values()))
 
 
 async def publish_uploads(
@@ -380,17 +524,30 @@ async def run_reindex(
     the drift repair) and the commit, so no upload or delete can change
     the index between the moment it is read and the moment its rows are
     written. Failures are counted and re-raised: whoever asked for the
-    reindex decides what a failure means for them.
+    reindex decides what a failure means for them. A deleted channel is not
+    a failure: the run is counted as missing and raises :class:`ChannelGone`,
+    before anything is written if the channel went while this waited for
+    the lock.
+
+    A mirror is refused with :class:`MirrorChannel` before anything is read,
+    written or counted. Its index is the upstream's; one built here would
+    list only the archives that happen to be cached, and look fresh.
     """
+    if channel.mirror_url:
+        raise MirrorChannel("cannot reindex a mirror channel")
     name = channel.name
     with REINDEX_DURATION.labels(channel=name).time():
         try:
             async with channel_write_lock(session, channel.id):
+                await require_channel(session, channel)
                 outcome = await reindex_channel(session, storage, channel, verify=verify)
                 await session.commit()
-        except Exception:
-            REINDEX_RUNS.labels(channel=name, result="failure").inc()
+        except Exception as exc:
             await session.rollback()
+            if isinstance(exc, ChannelGone) or await channel_is_gone(name):
+                _count_missing(name)
+                raise ChannelGone(f"channel {name!r} was deleted") from exc
+            REINDEX_RUNS.labels(channel=name, result="failure").inc()
             raise
     REINDEX_RUNS.labels(channel=name, result="success").inc()
     log.info(
@@ -404,6 +561,11 @@ async def run_reindex(
     return outcome
 
 
+def _count_missing(channel_name: str) -> None:
+    log.warning("reindex.channel_missing", channel=channel_name)
+    REINDEX_RUNS.labels(channel=channel_name, result="missing").inc()
+
+
 async def run_reindex_by_name(
     channel_name: str, storage: Storage, *, verify: bool = False
 ) -> IndexResult | None:
@@ -413,14 +575,20 @@ async def run_reindex_by_name(
         result = await session.execute(select(Channel).where(Channel.name == channel_name))
         channel = result.scalar_one_or_none()
         if channel is None:
-            log.warning("reindex.channel_missing", channel=channel_name)
-            REINDEX_RUNS.labels(channel=channel_name, result="missing").inc()
+            _count_missing(channel_name)
             return None
-        return await run_reindex(session, storage, channel, verify=verify)
+        try:
+            return await run_reindex(session, storage, channel, verify=verify)
+        except ChannelGone:
+            return None
 
 
 async def channel_is_gone(channel_name: str) -> bool:
     """Whether the channel was deleted, for work that failed while it ran.
+
+    :func:`require_channel` keeps work that holds the write lock from
+    starting on a deleted channel. This one tells afterwards why something
+    failed that runs without the lock, or whose rows went some other way.
 
     By name, because SQLite gives the id of a deleted channel to a new one.
     ``False`` if the database can't say: the caller then handles the failure
