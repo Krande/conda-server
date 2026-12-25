@@ -110,8 +110,11 @@ the raw secret never appears in a ConfigMap:
 ```
 
 Name the password-only var something that doesn't start with
-`CONDA_SERVER_` — pydantic-settings parses every prefixed variable and
-will reject `CONDA_SERVER_DATABASE__PASSWORD` as an unknown field.
+`CONDA_SERVER_DATABASE__`: a field that section doesn't know, such as
+`CONDA_SERVER_DATABASE__PASSWORD`, stops the server at startup. The other
+sections reject unknown fields too, except `UPSTREAM`. An unknown name
+without a section, or with an unknown one, is ignored without a message, so
+a misspelt `CONDA_SERVER_BASE_ULR` simply has no effect.
 
 ## S3-compatible storage
 
@@ -577,8 +580,8 @@ walkthroughs (dev, self-hosted prod, hyperscaler-managed) and the
 required-values cheat sheet. It bundles every gotcha from this doc:
 optional Postgres StatefulSet, optional CORS post-install Job, optional
 NetworkPolicy, optional k8up resources, optional PrometheusRule for the
-domain alerts, and a pre-install migration Job that runs `alembic
-upgrade head` before the API pod boots.
+domain alerts, and a migration step (a hook Job or an init container)
+that runs `alembic upgrade head` before the API pod boots.
 
 Garage / MinIO themselves remain out of scope — pre-provision the
 bucket with your existing tooling, then let the chart's `bucketCors`

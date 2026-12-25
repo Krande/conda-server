@@ -176,7 +176,8 @@ Helm chart for Kubernetes ships in
 Releases are cut by merging a PR into `main`. The
 [`tag-on-pr-merge`](./.github/workflows/tag-on-pr-merge.yaml) workflow hands
 the decision to [deputy](https://github.com/Krande/deputy), which reads the
-PR's `release-*` label, bumps the version in `pyproject.toml`, tags `vX.Y.Z`
+PR's `release-*` label, bumps the version in `pyproject.toml` and
+the Helm chart's `appVersion`, tags `vX.Y.Z`
 and cuts a GitHub Release. The tag triggers
 [`build-and-push`](./.github/workflows/build-and-push.yaml), which publishes
 the image as `:X.Y.Z`, `:X.Y`, `:latest` and `:sha-<short>`. Repo-specific

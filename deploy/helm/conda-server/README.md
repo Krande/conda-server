@@ -10,7 +10,7 @@ sophistication.
 
 ### 1. Dev / kicking the tyres
 
-Bundled Postgres, local-filesystem storage, no ingress, no OIDC. Fine
+Bundled Postgres, packages on a volume, no ingress, no OIDC. Fine
 for `helm install` against any cluster (kind, k3d, k3s) just to see
 the UI come up.
 
@@ -56,24 +56,68 @@ CORS UI / Terraform resource).
 | `postgresql.enabled` OR `externalDatabase.url` | always — pick exactly one          |
 | `secrets.values.dbPassword`        | when bundled Postgres is enabled OR the external URL uses `$(DB_PASSWORD)` substitution |
 | `storage.backend` + `storage.url`  | always                                          |
+| `storage.persistence.*`            | when `backend=local` and the defaults (10Gi, default storage class) don't fit |
 | `storage.endpoint`                 | when `backend=s3` and the endpoint isn't AWS    |
 | `secrets.values.s3AccessKeyId/SecretAccessKey` | when `backend=s3` and not using IAM/instance profile |
+| the same two, as account name / account key | when `backend=azure` and not using a managed identity. The account name is needed either way, here or in an `https://<account>.blob.core.windows.net/<container>` URL |
+| `secrets.values.s3SecretAccessKey` | when `backend=gcs` and not using workload identity: the service-account JSON |
 | `app.oidc.issuer`                  | when OIDC is wanted                             |
 | `secrets.values.oidcClientId/Secret` | when `app.oidc.issuer` is set                 |
 | `ingress.host`                     | when `ingress.enabled=true`                     |
 | `bucketCors.bucket/endpoint/allowedOrigin` | when `bucketCors.enabled=true`          |
 | `blobCors.accountName/allowedOrigin` | when `blobCors.enabled=true` (azure backend) |
 
+## Before you upgrade
+
+### From 0.1.x to 0.2.0
+
+Every upgrade to 0.2.0 replaces the API pods, and restarts the bundled
+Postgres once. Its data and all resource names stay as they are.
+
+- **Default image.** Without `image.tag` the chart ran the 0.0.1 image; it now
+  runs the release named in `appVersion`. The migrations of all releases in
+  between are applied, so back up the database first, or set `image.tag` to
+  stay where you are.
+- **`storage.backend=local`** now creates a 10Gi PVC and mounts it at
+  `storage.url`. Set `storage.persistence` first if the default storage class
+  doesn't suit: the class can't be changed later. The volume starts empty; copy
+  out packages you kept under `/tmp` before you upgrade. Upgrades now have a
+  short downtime, and more than one replica needs a ReadWriteMany volume.
+- **`storage.backend=azure` or `gcs`** now uses the storage keys in the Secret
+  if they are set. Leave them empty to keep using a managed or workload
+  identity.
+- **`k8up` with an external database** now dumps that database. Set
+  `k8up.image` if the server is newer than Postgres 16.
+- **Migrations** run in an init container of the API pod, unless you use both
+  `externalDatabase.url` and `secrets.existingSecret`: then nothing changes.
+- **After a first install that timed out**, delete the Job it left behind:
+  `kubectl delete job -l app.kubernetes.io/instance=<release>`.
+
 ## How the moving parts fit together
 
-**Migration Job** (Helm pre-install/pre-upgrade hook): runs `alembic
-upgrade head` before the API pod starts so it never crashloops on a
-behind schema. Disable with `migrationJob.enabled=false` if you run
-alembic out of band.
+**Migrations**: `alembic upgrade head` runs before new API pods serve, so
+they never crashloop on a behind schema. Where it runs depends on what
+exists before the release does:
+
+- `externalDatabase.url` + `secrets.existingSecret`: a Job, as a Helm
+  pre-install/pre-upgrade hook. If it fails, the release stops there.
+- the chart's own Secret or the bundled Postgres: an init container of the
+  API pod, because Helm creates both only after the pre-install hooks. If it
+  fails, the new pod doesn't start; on a rolling update the old ones keep
+  serving. See `kubectl logs <pod> -c migrate`.
+
+Disable both with `migrationJob.enabled=false` if you run alembic out of
+band.
 
 **Bundled Postgres** (StatefulSet): single-replica, RWO PVC, no HA.
 Good for dev + small prod. Disable + use `externalDatabase.url` for
 managed or HA Postgres.
+
+**Local package storage** (`storage.backend=local`): a PVC mounted at
+`storage.url`. `helm uninstall` keeps it. On a ReadWriteOnce volume only one
+replica is possible and an upgrade stops the old pod first, so there is a
+short downtime. `storage.persistence.enabled=false` uses an emptyDir and
+loses the packages whenever the pod is replaced.
 
 **Bucket CORS Job** (Helm post-install/post-upgrade hook): runs
 `PutBucketCors` against the configured S3 endpoint via curl with
@@ -96,8 +140,9 @@ not restricted by the chart — locking it down requires
 deployment-specific knowledge of where your DB / S3 / OIDC live.
 
 **k8up resources** (off by default; needs the k8up operator
-pre-installed): nightly `pg_dump → restic backup --stdin`, weekly
-prune, monthly repo check. Schedules are configurable. Repo + REST
+pre-installed): nightly `pg_dump → restic backup --stdin` of the bundled
+or the external Postgres, weekly prune, monthly repo check. For an
+external server newer than `postgresql.image`, set `k8up.image`. Schedules are configurable. Repo + REST
 credentials live in operator-managed Secrets you reference by name.
 
 **PrometheusRule / ConfigMap** (off by default): four alert rules
@@ -147,7 +192,8 @@ against a cluster without prometheus-operator. That's not a chart bug.
 ## Release process
 
 ```bash
-# Bump Chart.yaml version + appVersion if shipping a new app.
+# Bump `version` in Chart.yaml when the chart changes. `appVersion` is
+# written by the app's release, together with pyproject.toml.
 helm package deploy/helm/conda-server -d /tmp
 # Push the .tgz to whatever chart registry you use (OCI, ChartMuseum,
 # a static HTTP host with helm-repo-index, GitHub Pages, …).

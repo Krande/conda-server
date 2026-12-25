@@ -13,5 +13,9 @@ marker = "<!-- CONDA_SERVER_PR_BOT -->"
 
 [release]
 # The version lives in pyproject.toml (this matches deputy's default; kept
-# explicit as the one release knob this repo actually pins).
+# explicit).
 version_toml = ["pyproject.toml:project.version"]
+# The chart's default image tag. This is a text substitution of every
+# "appVersion: <version>" in the file, and the chart has one. The image is
+# tagged with the bare number, which is what is written here.
+version_variables = ["deploy/helm/conda-server/Chart.yaml:appVersion"]

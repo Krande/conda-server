@@ -4,6 +4,7 @@ import asyncio
 from logging.config import fileConfig
 
 from alembic import context
+from sqlalchemy import text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
@@ -20,6 +21,9 @@ settings = get_settings()
 config.set_main_option("sqlalchemy.url", settings.database.url)
 
 target_metadata = Base.metadata
+
+# Any fixed number no other application on the same database uses as a lock.
+MIGRATION_LOCK = 0x636F6E6461  # "conda"
 
 
 def run_migrations_offline() -> None:
@@ -41,6 +45,12 @@ def _run_sync(connection: Connection) -> None:
         render_as_batch=settings.database.url.startswith("sqlite"),
     )
     with context.begin_transaction():
+        # Several servers may migrate at the same time, and Alembic takes no
+        # lock. The first one migrates; the others wait here, then read the
+        # current revision and find nothing left to do. Released at the end
+        # of the transaction, also when the process dies.
+        if connection.dialect.name == "postgresql":
+            connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": MIGRATION_LOCK})
         context.run_migrations()
 
 
