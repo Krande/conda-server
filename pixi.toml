@@ -69,7 +69,7 @@ ruff = "==0.16.3"
 lint = { cmd = "ruff format --check src tests scripts && ruff check src tests scripts",description = "Check formatting + lint with the CI-pinned ruff" }
 
 [feature.prod.tasks]
-serve = { cmd = "uvicorn conda_server.app:create_app --factory --host 0.0.0.0 --port 8000 --reload", description = "Run the API server (dev mode with reload)" }
+serve = { cmd = "uvicorn conda_server.app:create_app --factory --host 0.0.0.0 --port 8000 --reload", description = "Run the API server for local development over http (reload, session cookies not limited to https)", env = { CONDA_SERVER_AUTH__SESSION_HTTPS_ONLY = "false" } }
 migrate = { cmd = "alembic upgrade head", description = "Apply database migrations" }
 makemigration = { cmd = "alembic revision --autogenerate -m", description = "Generate a new migration (pass a message)" }
 reindex = { cmd = "conda-server reindex", description = "Reindex a channel from object storage" }
