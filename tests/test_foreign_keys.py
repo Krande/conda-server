@@ -42,6 +42,7 @@ from conda_server.models import (
 from conda_server.storage import build_storage
 from tests.conftest import make_session_cookie
 
+CLEANUP = "c2f86d0b71e9"
 BEFORE_CLEANUP = "a4c7e1f08b35"
 
 
@@ -500,7 +501,7 @@ def test_the_migration_removes_exactly_the_orphans(migrated, caplog):
     assert _orphans(path)
 
     caplog.set_level(logging.INFO, logger="alembic")
-    command.upgrade(config, "head")
+    command.upgrade(config, CLEANUP)
 
     removed = {
         "api_keys": {10},
@@ -542,7 +543,7 @@ def test_the_migration_removes_exactly_the_orphans(migrated, caplog):
     command.downgrade(config, BEFORE_CLEANUP)
     assert _dump(path) == expected
     caplog.clear()
-    command.upgrade(config, "head")
+    command.upgrade(config, CLEANUP)
     assert _dump(path) == expected
     assert not [r for r in caplog.records if r.name == "alembic.orphans"]
 
