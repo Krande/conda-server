@@ -16,6 +16,18 @@ for production switch to externalDatabase.url against a managed/HA
 cluster.
 {{- end }}
 
+{{- $localStorage := include "conda-server.localStorage" . }}
+{{- if eq $localStorage "ephemeral" }}
+
+WARNING: storage.persistence is disabled. All packages are LOST whenever
+the pod is replaced (upgrade, eviction, node restart).
+{{- else if $localStorage }}
+
+Packages are stored in the PersistentVolumeClaim {{ include "conda-server.packagesClaim" . }}.
+`helm uninstall` leaves it in place; delete it by hand if you no longer
+need the packages.
+{{- end }}
+
 {{- if and (eq .Values.storage.backend "s3") (not .Values.bucketCors.enabled) }}
 
 NOTE: storage.backend=s3 but bucketCors is disabled. The browser

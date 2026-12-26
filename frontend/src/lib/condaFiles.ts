@@ -28,7 +28,7 @@ import { strFromU8, unzipSync } from "fflate";
 import { ZSTDDecoder } from "zstddec/stream";
 
 // The wasm blob is ~250 KB; load it once per session and reuse for every
-// archive the user opens. The dynamic import in PackageDetail already
+// archive the user opens. The dynamic import in FilesSection already
 // lazy-loads this module, so the wasm fetch only happens on first click.
 let decoderPromise: Promise<ZSTDDecoder> | null = null;
 function getZstdDecoder(): Promise<ZSTDDecoder> {
