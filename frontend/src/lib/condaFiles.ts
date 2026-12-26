@@ -73,18 +73,21 @@ function findZstdFrameEnd(buf: Uint8Array, off: number): number {
   // Frame_Content_Size: 0|2|4|8 bytes, or 1 when single-segment + fcsFlag=0.
   p += fcsFlag === 0 ? (singleSegment ? 1 : 0) : (1 << fcsFlag);
   // Blocks: 3-byte header { last:1, type:2, size:21 } + payload.
-  while (p < buf.length) {
+  let lastBlock = 0;
+  while (!lastBlock && p < buf.length) {
     if (buf.length - p < 3) throw new Error("truncated zstd block header");
     const bh = buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16);
     p += 3;
-    const lastBlock = bh & 0x1;
+    lastBlock = bh & 0x1;
     const blockType = (bh >> 1) & 0x3;
     const blockSize = bh >> 3;
     if (blockType === 3) throw new Error("reserved zstd block type");
     p += blockType === 1 ? 1 : blockSize; // RLE blocks are always 1 byte.
-    if (lastBlock) break;
   }
   if (checksumFlag) p += 4;
+  // The decoder doesn't report an incomplete frame: it returns unrelated
+  // memory as the output when the frame declares its content size.
+  if (!lastBlock || p > buf.length) throw new Error("truncated zstd frame");
   return p;
 }
 
@@ -294,11 +297,17 @@ function extractTarMember(tar: Uint8Array, target: string): Uint8Array | null {
   let offset = 0;
   while (offset + 512 <= tar.length) {
     const nameEnd = indexOfNul(tar, offset, offset + 100);
-    const name = decoder.decode(tar.subarray(offset, nameEnd));
+    let name = decoder.decode(tar.subarray(offset, nameEnd));
     // Two consecutive zero blocks signal end-of-archive.
     if (!name) {
       offset += 512;
       continue;
+    }
+    // POSIX headers ("ustar" + NUL) may keep the leading directories in a
+    // separate prefix field; old GNU ones use those bytes for other data.
+    if (decoder.decode(tar.subarray(offset + 257, offset + 263)) === "ustar\0" && tar[offset + 345]) {
+      const prefixEnd = indexOfNul(tar, offset + 345, offset + 500);
+      name = `${decoder.decode(tar.subarray(offset + 345, prefixEnd))}/${name}`;
     }
     // Size field: 11 octal digits + NUL at offset 124.
     const sizeEnd = indexOfNul(tar, offset + 124, offset + 135);
