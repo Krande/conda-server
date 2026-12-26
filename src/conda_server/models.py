@@ -68,7 +68,7 @@ class Channel(Base):
     # storage are fetched from this upstream URL (no trailing slash), with
     # packages kept and repodata cached for mirror_cache_seconds.
     mirror_url: Mapped[str | None] = mapped_column(String(512))
-    mirror_cache_seconds: Mapped[int] = mapped_column(Integer, default=900)
+    mirror_cache_seconds: Mapped[int] = mapped_column(Integer, default=900, server_default="900")
     # Days a fetched package is kept, None for good. See conda_server.mirror_retention.
     mirror_retention_days: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
