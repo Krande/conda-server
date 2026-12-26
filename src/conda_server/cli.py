@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import typer
 import uvicorn
@@ -13,7 +14,7 @@ from conda_server.config import get_settings
 from conda_server.db import dispose_engine, get_sessionmaker
 from conda_server.logging import configure_logging, get_logger
 from conda_server.models import Channel, ChannelMember, User
-from conda_server.publish import run_reindex
+from conda_server.publish import ChannelGone, run_reindex
 from conda_server.storage import get_storage
 
 app = typer.Typer(add_completion=False, help="conda-server CLI")
@@ -76,7 +77,7 @@ def reindex(
 
 async def _reindex(channel_name: str, verify: bool = False) -> None:
     settings = get_settings()
-    configure_logging(settings.logging)
+    configure_logging(settings.logging, stream=sys.stderr)
     storage = get_storage()
     sm = get_sessionmaker()
     try:
@@ -88,7 +89,11 @@ async def _reindex(channel_name: str, verify: bool = False) -> None:
                 raise typer.Exit(code=1)
             # Same lock and metrics as the server's reindex, so a CLI run
             # cannot overwrite an upload landing at the same time.
-            outcome = await run_reindex(session, storage, channel, verify=verify)
+            try:
+                outcome = await run_reindex(session, storage, channel, verify=verify)
+            except ChannelGone as exc:
+                rprint(f"[red]channel not found:[/red] {channel_name}")
+                raise typer.Exit(code=1) from exc
         rprint(
             f"[green]reindexed[/green] {outcome.channel}: "
             f"+{outcome.added} ~{outcome.updated} -{outcome.removed} !{outcome.repaired}"
@@ -136,7 +141,7 @@ def backfill_about(
 
 async def _backfill_about(channel_name: str, limit: int, force: bool, concurrency: int) -> None:
     settings = get_settings()
-    configure_logging(settings.logging)
+    configure_logging(settings.logging, stream=sys.stderr)
     storage = get_storage()
     sm = get_sessionmaker()
     try:
@@ -203,7 +208,7 @@ def channel_members(
 
 async def _channel_grant(channel_name: str, email: str, role: str) -> None:
     settings = get_settings()
-    configure_logging(settings.logging)
+    configure_logging(settings.logging, stream=sys.stderr)
     sm = get_sessionmaker()
     try:
         async with sm() as session:
@@ -230,7 +235,7 @@ async def _channel_grant(channel_name: str, email: str, role: str) -> None:
 
 async def _channel_revoke(channel_name: str, email: str) -> None:
     settings = get_settings()
-    configure_logging(settings.logging)
+    configure_logging(settings.logging, stream=sys.stderr)
     sm = get_sessionmaker()
     try:
         async with sm() as session:
@@ -255,7 +260,7 @@ async def _channel_revoke(channel_name: str, email: str) -> None:
 
 async def _channel_members(channel_name: str) -> None:
     settings = get_settings()
-    configure_logging(settings.logging)
+    configure_logging(settings.logging, stream=sys.stderr)
     sm = get_sessionmaker()
     try:
         async with sm() as session:

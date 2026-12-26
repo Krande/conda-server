@@ -70,6 +70,7 @@ All settings accept nested env vars with the `CONDA_SERVER_` prefix and
 | `CONDA_SERVER_UPLOAD__MAX_TOTAL_BYTES` | `4 GiB` | Per-request cap across all files. |
 | `CONDA_SERVER_UPSTREAM__ALLOWED_INTERNAL` | `[]` | JSON list of internal hosts and networks users may browse and import from. See [Upstream addresses](#upstream-addresses). |
 | `CONDA_SERVER_LOGGING__FORMAT` | `json` | `json` or `console`. |
+| `CONDA_SERVER_LOGGING__LEVEL` | `INFO` | Lowest level written, for uvicorn's access log and the other libraries too. The server logs to stdout, CLI commands to stderr. |
 | `ISSUE_REPORT_TOKEN` | _unset_ | Token for [issue reporting](#issue-reporting). Not prefixed, never stored in the database. |
 | `ISSUE_REPORT_TOKEN_FILE` | _unset_ | Path to a file holding that token instead (a mounted secret). |
 | `ISSUE_REPORT_ALLOWED_HOSTS` | _unset_ | Comma-separated Forgejo hosts the token may be sent to. |
@@ -110,8 +111,11 @@ the raw secret never appears in a ConfigMap:
 ```
 
 Name the password-only var something that doesn't start with
-`CONDA_SERVER_` — pydantic-settings parses every prefixed variable and
-will reject `CONDA_SERVER_DATABASE__PASSWORD` as an unknown field.
+`CONDA_SERVER_DATABASE__`: a field that section doesn't know, such as
+`CONDA_SERVER_DATABASE__PASSWORD`, stops the server at startup. The other
+sections reject unknown fields too, except `UPSTREAM`. An unknown name
+without a section, or with an unknown one, is ignored without a message, so
+a misspelt `CONDA_SERVER_BASE_ULR` simply has no effect.
 
 ## S3-compatible storage
 
@@ -634,8 +638,8 @@ walkthroughs (dev, self-hosted prod, hyperscaler-managed) and the
 required-values cheat sheet. It bundles every gotcha from this doc:
 optional Postgres StatefulSet, optional CORS post-install Job, optional
 NetworkPolicy, optional k8up resources, optional PrometheusRule for the
-domain alerts, and a pre-install migration Job that runs `alembic
-upgrade head` before the API pod boots.
+domain alerts, and a migration step (a hook Job or an init container)
+that runs `alembic upgrade head` before the API pod boots.
 
 Garage / MinIO themselves remain out of scope — pre-provision the
 bucket with your existing tooling, then let the chart's `bucketCors`
