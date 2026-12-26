@@ -70,6 +70,7 @@ All settings accept nested env vars with the `CONDA_SERVER_` prefix and
 | `CONDA_SERVER_UPLOAD__MAX_TOTAL_BYTES` | `4 GiB` | Per-request cap across all files. |
 | `CONDA_SERVER_UPSTREAM__ALLOWED_INTERNAL` | `[]` | JSON list of internal hosts and networks users may browse and import from. See [Upstream addresses](#upstream-addresses). |
 | `CONDA_SERVER_LOGGING__FORMAT` | `json` | `json` or `console`. |
+| `CONDA_SERVER_LOGGING__LEVEL` | `INFO` | Lowest level written, for uvicorn's access log and the other libraries too. The server logs to stdout, CLI commands to stderr. |
 | `ISSUE_REPORT_TOKEN` | _unset_ | Token for [issue reporting](#issue-reporting). Not prefixed, never stored in the database. |
 | `ISSUE_REPORT_TOKEN_FILE` | _unset_ | Path to a file holding that token instead (a mounted secret). |
 | `ISSUE_REPORT_ALLOWED_HOSTS` | _unset_ | Comma-separated Forgejo hosts the token may be sent to. |
