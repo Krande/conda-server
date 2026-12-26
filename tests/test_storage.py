@@ -12,8 +12,9 @@ from pathlib import Path
 import pytest
 from obstore.store import LocalStore, MemoryStore
 
+from conda_server import storage as storage_module
 from conda_server.config import StorageSettings
-from conda_server.storage import ObstoreStorage, build_storage
+from conda_server.storage import STREAM_CHUNK, ObstoreStorage, build_storage
 
 
 @pytest.fixture
@@ -126,3 +127,73 @@ async def test_obstore_localstore_direct(tmp_path: Path):
     storage = ObstoreStorage(LocalStore(str(tmp_path)), supports_signing=False)
     await storage.put("a.txt", b"x")
     assert await storage.get("a.txt") == b"x"
+
+
+async def _pieces(size: int):
+    for start in range(0, size, 1 << 20):
+        yield b"x" * min(1 << 20, size - start)
+
+
+#: Held in the writer's memory, and written in parts.
+SIZES = [3000, 11 << 20]
+
+
+def _files(root: Path) -> list[str]:
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_a_staged_object_appears_only_when_published(tmp_path: Path, size: int):
+    storage = ObstoreStorage(LocalStore(str(tmp_path)), supports_signing=False)
+    staged = await storage.stage_stream("a/b.conda", _pieces(size), expected_size=size)
+    assert staged.size == size
+    assert await storage.head("a/b.conda") is None
+    assert [meta async for meta in storage.list("")] == []
+
+    await staged.publish()
+    await staged.abort()  # does nothing any more
+    meta = await storage.head("a/b.conda")
+    assert meta is not None and meta.size == size
+    assert _files(tmp_path) == ["a/b.conda"]
+    with pytest.raises(RuntimeError):
+        await staged.publish()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", SIZES)
+async def test_an_aborted_object_leaves_the_key_as_it_was(tmp_path: Path, size: int):
+    storage = ObstoreStorage(LocalStore(str(tmp_path)), supports_signing=False)
+    await storage.put("a/b.conda", b"earlier")
+    staged = await storage.stage_stream("a/b.conda", _pieces(size))
+    await staged.abort()
+    await staged.abort()
+    assert _files(tmp_path) == ["a/b.conda"]
+    assert await storage.get("a/b.conda") == b"earlier"
+
+
+@pytest.mark.asyncio
+async def test_writers_bound_the_parts_in_flight(mem_storage: ObstoreStorage, monkeypatch):
+    """obstore keeps every part in memory until it is sent, 12 by default."""
+    opened = []
+    real = storage_module.obstore.open_writer_async
+
+    def _open(store, key, **kwargs):
+        opened.append((kwargs["buffer_size"], kwargs.get("max_concurrency")))
+        return real(store, key, **kwargs)
+
+    monkeypatch.setattr(storage_module.obstore, "open_writer_async", _open)
+    await mem_storage.put_stream("a.conda", _pieces(3000))
+    assert opened == [(10 << 20, 4)]
+
+
+async def test_stream_yields_small_chunks(tmp_path):
+    """A download has a chunk in memory for as long as its client takes."""
+    storage = ObstoreStorage(LocalStore(str(tmp_path)), supports_signing=False)
+    data = bytes(range(256)) * (8 * STREAM_CHUNK // 256)
+    await storage.put("large", data)
+
+    chunks = [chunk async for chunk in storage.stream("large")]
+
+    assert b"".join(chunks) == data
+    assert max(map(len, chunks)) < 2 * STREAM_CHUNK
