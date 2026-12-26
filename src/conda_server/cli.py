@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import typer
 import uvicorn
@@ -76,7 +77,7 @@ def reindex(
 
 async def _reindex(channel_name: str, verify: bool = False) -> None:
     settings = get_settings()
-    configure_logging(settings.logging)
+    configure_logging(settings.logging, stream=sys.stderr)
     storage = get_storage()
     sm = get_sessionmaker()
     try:
@@ -140,7 +141,7 @@ def backfill_about(
 
 async def _backfill_about(channel_name: str, limit: int, force: bool, concurrency: int) -> None:
     settings = get_settings()
-    configure_logging(settings.logging)
+    configure_logging(settings.logging, stream=sys.stderr)
     storage = get_storage()
     sm = get_sessionmaker()
     try:
@@ -207,7 +208,7 @@ def channel_members(
 
 async def _channel_grant(channel_name: str, email: str, role: str) -> None:
     settings = get_settings()
-    configure_logging(settings.logging)
+    configure_logging(settings.logging, stream=sys.stderr)
     sm = get_sessionmaker()
     try:
         async with sm() as session:
@@ -234,7 +235,7 @@ async def _channel_grant(channel_name: str, email: str, role: str) -> None:
 
 async def _channel_revoke(channel_name: str, email: str) -> None:
     settings = get_settings()
-    configure_logging(settings.logging)
+    configure_logging(settings.logging, stream=sys.stderr)
     sm = get_sessionmaker()
     try:
         async with sm() as session:
@@ -259,7 +260,7 @@ async def _channel_revoke(channel_name: str, email: str) -> None:
 
 async def _channel_members(channel_name: str) -> None:
     settings = get_settings()
-    configure_logging(settings.logging)
+    configure_logging(settings.logging, stream=sys.stderr)
     sm = get_sessionmaker()
     try:
         async with sm() as session:
