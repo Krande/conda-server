@@ -15,16 +15,14 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-import pytest_asyncio
 from sqlalchemy import select
 
 from conda_server import storage as storage_module
-from conda_server.config import StorageSettings, get_settings
+from conda_server.config import get_settings
 from conda_server.db import get_sessionmaker
 from conda_server.metrics import REINDEX_RUNS
 from conda_server.models import Channel, PackageVersion, User
 from conda_server.publish import ADVISORY_LOCK_NAMESPACE, channel_write_lock
-from conda_server.storage import build_storage
 from tests.conftest import make_session_cookie
 
 from .test_reindex_footprint import make_archive
@@ -67,37 +65,6 @@ def _fresh_process_locks():
     publish._PROCESS_LOCKS.clear()
     yield
     publish._PROCESS_LOCKS.clear()
-
-
-@pytest_asyncio.fixture
-async def file_database(app, tmp_path):
-    """A SQLite file instead of the shared in-memory database.
-
-    The in-memory engine hands every session the same connection, so one
-    session sees another's uncommitted rows and the race a lock exists
-    for cannot happen. A file gives each session its own connection, as
-    a deployment has.
-    """
-    from conda_server.db import Base, configure_engine, dispose_engine
-
-    await dispose_engine()
-    engine = configure_engine(f"sqlite+aiosqlite:///{tmp_path / 'db.sqlite'}")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    try:
-        yield
-    finally:
-        await dispose_engine()
-
-
-@pytest.fixture
-def local_storage(tmp_path):
-    storage = build_storage(StorageSettings(backend="local", url=str(tmp_path / "objects")))
-    storage_module.set_storage(storage)
-    try:
-        yield storage
-    finally:
-        storage_module.reset_storage()
 
 
 async def _seed(channel_name: str) -> str:
