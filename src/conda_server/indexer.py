@@ -392,7 +392,7 @@ async def _entry_from_archive(
     fd, tmp_path = tempfile.mkstemp(suffix=suffix)
     try:
         sha = hashlib.sha256()
-        md5 = hashlib.md5()
+        md5 = hashlib.md5(usedforsecurity=False)
         written = 0
         try:
             with os.fdopen(fd, "wb") as tmp:
@@ -948,9 +948,7 @@ def _timestamp_from_ms(ts: int | float) -> datetime:
     return datetime.fromtimestamp(float(ts) / 1000.0, tz=UTC)
 
 
-async def repodata_payload(
-    _session: AsyncSession, _channel: Channel, subdir: str
-) -> dict[str, Any]:
+def repodata_payload(subdir: str) -> dict[str, Any]:
     """Minimal empty repodata used as a fallback when no file exists in storage yet."""
     return {
         "info": {"subdir": subdir},

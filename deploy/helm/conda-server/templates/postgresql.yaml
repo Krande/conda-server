@@ -17,6 +17,7 @@ spec:
         {{- include "conda-server.dbSelectorLabels" . | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+      enableServiceLinks: false
       securityContext:
         # postgres image runs root → gosu drops to uid 70; fsGroup
         # makes the data PVC writable by that user.
@@ -44,6 +45,13 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data
+            # The root file system is read-only: the socket and its lock file
+            # go here (/var/run is a link to /run in the image) ...
+            - name: run
+              mountPath: /var/run/postgresql
+            # ... and the temporary files of the entrypoint's shell here.
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             exec:
               command: ["pg_isready", "-U", "conda-server", "-d", "conda-server"]
@@ -59,11 +67,17 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           securityContext:
-            allowPrivilegeEscalation: true
-            readOnlyRootFilesystem: false
+            # gosu isn't setuid: it drops from root with SETUID and SETGID.
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
               add: ["CHOWN", "DAC_READ_SEARCH", "FOWNER", "SETGID", "SETUID"]
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
   volumeClaimTemplates:
     - metadata:
         name: data

@@ -2,49 +2,11 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/Button";
 import { Card, CardBody, CardHeader } from "@/components/ui/Card";
-import { EmptyState } from "@/components/ui/EmptyState";
-import { PageSpinner } from "@/components/ui/Spinner";
 import { CreateChannelForm } from "@/components/CreateChannelForm";
 import { IssueReportingCard } from "@/components/IssueReportingCard";
-import { loginRedirectUrl, useCurrentUser } from "@/lib/auth";
 
 export default function Admin() {
-  const { isLoggedIn, isAdmin, isLoading } = useCurrentUser();
   const [lastCreated, setLastCreated] = useState<string | null>(null);
-
-  if (isLoading) return <PageSpinner />;
-
-  if (!isLoggedIn) {
-    return (
-      <EmptyState
-        title="Sign in required"
-        description="The admin dashboard is restricted to signed-in admins."
-        action={
-          <Button
-            onClick={() => {
-              window.location.href = loginRedirectUrl("/admin");
-            }}
-          >
-            Sign in
-          </Button>
-        }
-      />
-    );
-  }
-
-  if (!isAdmin) {
-    return (
-      <EmptyState
-        title="Admin access required"
-        description="Your account is not an admin. Ask an existing admin to add your email to auth.initial_admins, then sign in again."
-        action={
-          <Link to="/">
-            <Button variant="secondary">Back to home</Button>
-          </Link>
-        }
-      />
-    );
-  }
 
   return (
     <div className="space-y-6">

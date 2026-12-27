@@ -14,6 +14,7 @@ import pytest
 from conda_server.db import get_sessionmaker
 from conda_server.models import Channel, ChannelMember, User
 from tests.conftest import make_session_cookie
+from tests.test_channel_admin import _stub_index
 
 
 async def _add_user(subject: str, email: str, role: str = "user") -> User:
@@ -100,18 +101,12 @@ async def test_writer_can_upload(app, client, tmp_path):
     await _grant(channel, writer, "writer")
     cookie = make_session_cookie(writer.subject)
 
-    class _Idx:
-        subdir = "noarch"
-        name = "x"
-        version = "1.0"
-        build = "0"
-
     storage_module.set_storage(ObstoreStorage(LocalStore(str(tmp_path)), supports_signing=False))
     try:
         with (
             patch(
                 "conda_server.api.channels.rattler.IndexJson.from_package_archive",
-                return_value=_Idx(),
+                return_value=_stub_index(subdir="noarch"),
             ),
             patch("conda_server.api.channels._reindex_background"),
         ):
