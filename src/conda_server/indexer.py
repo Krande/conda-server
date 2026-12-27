@@ -392,7 +392,7 @@ async def _entry_from_archive(
     fd, tmp_path = tempfile.mkstemp(suffix=suffix)
     try:
         sha = hashlib.sha256()
-        md5 = hashlib.md5()
+        md5 = hashlib.md5(usedforsecurity=False)
         written = 0
         try:
             with os.fdopen(fd, "wb") as tmp:

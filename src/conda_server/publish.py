@@ -241,7 +241,7 @@ async def stage_one_package(
     try:
         spooled = 0
         sha = hashlib.sha256()
-        md5 = hashlib.md5()
+        md5 = hashlib.md5(usedforsecurity=False)
         with os.fdopen(fd, "wb") as tmp:
             while True:
                 chunk = await upload.read(UPLOAD_CHUNK)
