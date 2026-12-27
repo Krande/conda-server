@@ -63,6 +63,11 @@ about_backfill_per_sweep = 0
 # docs/deploying.md. Mirror channels are not affected.
 allowed_internal = []     # e.g. ["conda.internal.example", "10.20.0.0/16"]
 
+[mirror]
+# Cap on one file a mirror channel fetches from its upstream (repodata or
+# package), as stored. A larger one is refused with 502.
+max_file_bytes = 5368709120    # 5 GiB
+
 [logging]
 level = "INFO"
 format = "json"   # json | console
