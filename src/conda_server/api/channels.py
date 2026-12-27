@@ -86,6 +86,7 @@ from conda_server.publish import (
     UPLOAD_CHUNK,
     VALID_SUBDIRS,
     ChannelGone,
+    MirrorChannel,
     PackageExists,
     StagedPackage,
     channel_is_gone,
@@ -361,8 +362,15 @@ async def trigger_reindex(
     those a routine pass already suspects. It reads the whole channel, so
     it is the deliberate repair for an index known to be wrong, not
     something to schedule.
+
+    Mirror channels are rejected because their index is the upstream's.
     """
     _ = name
+    if channel.mirror_url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="cannot reindex a mirror channel",
+        )
     await audit.record(
         session,
         user,
@@ -1871,6 +1879,9 @@ async def _reindex_background(channel_name: str, verify: bool = False) -> None:
     """
     try:
         await run_reindex_by_name(channel_name, get_storage(), verify=verify)
+    except MirrorChannel as exc:
+        # Deleted and created again as a mirror since this was queued.
+        log.warning("reindex.refused", channel=channel_name, error=str(exc))
     except Exception as exc:
         report_exception(exc, kind="reindex", where="reindex")
         log.exception("reindex.failed", channel=channel_name, error=str(exc))

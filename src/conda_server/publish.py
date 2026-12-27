@@ -131,6 +131,10 @@ class ChannelGone(Exception):
     """The channel was deleted while work for it waited or ran."""
 
 
+class MirrorChannel(Exception):
+    """A mirror was asked for something only a channel with its own index can do."""
+
+
 @dataclass(frozen=True)
 class StoredPackage:
     """One archive on its way into the index, and what publishing it needs.
@@ -524,7 +528,13 @@ async def run_reindex(
     a failure: the run is counted as missing and raises :class:`ChannelGone`,
     before anything is written if the channel went while this waited for
     the lock.
+
+    A mirror is refused with :class:`MirrorChannel` before anything is read,
+    written or counted. Its index is the upstream's; one built here would
+    list only the archives that happen to be cached, and look fresh.
     """
+    if channel.mirror_url:
+        raise MirrorChannel("cannot reindex a mirror channel")
     name = channel.name
     with REINDEX_DURATION.labels(channel=name).time():
         try:
