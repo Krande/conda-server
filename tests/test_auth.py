@@ -10,6 +10,7 @@ import base64
 import json
 from urllib.parse import quote
 
+import httpx
 import pytest
 from itsdangerous import TimestampSigner
 from starlette.responses import RedirectResponse
@@ -178,6 +179,81 @@ async def test_callback_creates_user_and_sets_session(app, client, monkeypatch):
     me = await client.get("/api/auth/me", cookies=cookies)
     assert me.status_code == 200
     assert me.json()["subject"] == "authentik|new-user"
+
+
+# -------- issuer of the discovery document -------------------------------
+
+
+@pytest.fixture
+def discovery(client, monkeypatch):
+    """Configure an issuer and mock the discovery document that it serves."""
+
+    def _configure(configured: str, declared: str) -> None:
+        monkeypatch.setenv("CONDA_SERVER_AUTH__OIDC__ISSUER", configured)
+        monkeypatch.setenv("CONDA_SERVER_AUTH__OIDC__CLIENT_ID", "client")
+        monkeypatch.setenv("CONDA_SERVER_AUTH__OIDC__CLIENT_SECRET", "secret")
+        reset_settings()
+        auth_api.reset_oauth()
+
+        def _answer(request: httpx.Request) -> httpx.Response:
+            assert str(request.url) == "https://idp.example/app/.well-known/openid-configuration"
+            document = {
+                "issuer": declared,
+                "authorization_endpoint": "https://idp.example/authorize",
+                "token_endpoint": "https://idp.example/token",
+            }
+            return httpx.Response(200, json=document)
+
+        oidc = auth_api.get_oauth().create_client("oidc")
+        oidc.client_kwargs["transport"] = httpx.MockTransport(_answer)
+
+    yield _configure
+    monkeypatch.undo()
+    reset_settings()
+    auth_api.reset_oauth()
+
+
+def _assert_issuer_refused(response, caplog) -> None:
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert "auth.oidc.issuer" in detail
+    assert "example" not in detail
+    [record] = [r for r in caplog.records if "oidc.issuer_mismatch" in r.getMessage()]
+    assert record.levelname == "ERROR"
+    assert "https://idp.example/app" in record.getMessage()
+    assert "https://public.example/app" in record.getMessage()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", ["https://idp.example/app", "https://idp.example/app/"])
+@pytest.mark.parametrize("declared", ["https://idp.example/app", "https://idp.example/app/"])
+async def test_login_accepts_the_declared_issuer(client, discovery, configured, declared):
+    discovery(configured, declared)
+
+    response = await client.get("/api/auth/login")
+
+    assert response.status_code == 302
+    assert response.headers["location"].startswith("https://idp.example/authorize?")
+
+
+@pytest.mark.asyncio
+async def test_login_refuses_another_issuer(client, discovery, caplog):
+    discovery("https://idp.example/app", "https://public.example/app")
+
+    _assert_issuer_refused(await client.get("/api/auth/login"), caplog)
+
+
+@pytest.mark.asyncio
+async def test_callback_after_a_restart_refuses_another_issuer(client, discovery, caplog):
+    discovery("https://idp.example/app", "https://idp.example/app")
+    login = await client.get("/api/auth/login")
+    state = httpx.URL(login.headers["location"]).params["state"]
+
+    # A new process has no metadata yet and fetches it in the callback.
+    discovery("https://idp.example/app", "https://public.example/app")
+    response = await client.get("/api/auth/callback", params={"code": "c", "state": state})
+
+    _assert_issuer_refused(response, caplog)
 
 
 # -------- post-login redirect --------------------------------------------

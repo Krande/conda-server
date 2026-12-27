@@ -319,7 +319,7 @@ async def stage_one_package(
                 replace=replace,
                 name=package_name_str(index.name),
                 version=str(index.version),
-                build=index.build,
+                build=str(index.build),
             )
         except BaseException:
             await staged.abort()

@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -134,6 +135,9 @@ class UploadBody:
                 "on_part_end": self._on_part_end,
                 "on_end": self._on_end,
             },
+            # The parser's own limit is lower than MAX_PART_HEADER_BYTES and
+            # would refuse first; _count_header applies ours.
+            max_header_size=self._max_body_bytes,
         )
 
     def __aiter__(self) -> UploadBody:
@@ -210,12 +214,16 @@ class UploadBody:
         if b"name" not in options:
             raise _malformed('The Content-Disposition header field "name" must be provided.')
         name = self._decode(options[b"name"])
-        self._in_file = b"filename" in options
-        if self._in_file:
+        filename = (
+            self._decode(options[b"filename"])
+            if b"filename" in options
+            else _extended_filename(disposition)
+        )
+        self._in_file = filename is not None
+        if filename is not None:
             self._files += 1
             if self._files > MAX_FILES:
                 raise _malformed(f"Too many files. Maximum number of files is {MAX_FILES}.")
-            filename = self._decode(options[b"filename"])
             headers = Headers(raw=self._head.headers)
             self._events.append(FilePart(name, filename, headers, self))
         else:
@@ -250,6 +258,25 @@ class UploadBody:
             return raw.decode(self._charset)
         except (UnicodeDecodeError, LookupError):
             return raw.decode("latin-1")
+
+
+def _extended_filename(disposition: bytes | None) -> str | None:
+    """The file name of a part that has it only as ``filename*`` (RFC 5987).
+
+    The parser ignores such parameters, and without a file name the part would
+    be read as a text field. Under another name the parser returns the value.
+    """
+    if not disposition or b"filename*=" not in disposition:
+        return None
+    _, options = parse_options_header(disposition.replace(b"filename*=", b"filename-ext="))
+    charset, quote, rest = options.get(b"filename-ext", b"").decode("latin-1").partition("'")
+    _, second_quote, value = rest.partition("'")
+    if not (quote and second_quote):
+        return None
+    try:
+        return unquote(value, encoding=charset or "utf-8", errors="replace")
+    except LookupError:
+        return unquote(value, encoding="latin-1")
 
 
 def _malformed(detail: str = "There was an error parsing the body") -> HTTPException:

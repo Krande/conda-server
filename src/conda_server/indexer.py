@@ -439,7 +439,7 @@ def repodata_entry(
     entry: dict[str, Any] = {
         "name": _index_name(index),
         "version": str(index.version),
-        "build": index.build,
+        "build": str(index.build),
         "build_number": int(index.build_number or 0),
         "subdir": index.subdir,
         "size": size,

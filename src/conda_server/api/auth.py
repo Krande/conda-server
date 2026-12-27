@@ -11,9 +11,12 @@ in sync on every login so Authentik property changes propagate.
 from __future__ import annotations
 
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
+from authlib.integrations.base_client import MismatchingIssuerError
 from authlib.integrations.starlette_client import OAuth, OAuthError
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
@@ -23,7 +26,10 @@ from sqlalchemy import select
 from conda_server.auth import current_user, generate_token, hash_token, token_display_prefix
 from conda_server.config import get_settings
 from conda_server.db import SessionDep
+from conda_server.logging import get_logger
 from conda_server.models import ApiKey, User
+
+log = get_logger(__name__)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -63,6 +69,29 @@ def reset_oauth() -> None:
     _oauth = None
 
 
+@contextmanager
+def _provider_metadata() -> Iterator[None]:
+    """Answer 503 when the provider declares another issuer than the configured one.
+
+    The client fetches the discovery document with the first request that needs
+    it: a login, or a callback if the process restarted in between.
+    """
+    try:
+        yield
+    except MismatchingIssuerError as exc:
+        log.error(
+            "oidc.issuer_mismatch",
+            configured_issuer=get_settings().auth.oidc.issuer,
+            # Names the declared issuer; the exception has no field for it.
+            error=exc.description,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Sign-in is misconfigured: the OIDC provider declares another issuer "
+            "than auth.oidc.issuer",
+        ) from exc
+
+
 def _local_path(target: str | None) -> str:
     """Return ``target`` if it is a path on this server, else ``/``.
 
@@ -86,7 +115,8 @@ async def login(request: Request, redirect: str | None = None):
     # Always set, so that a value left by an abandoned login is not reused.
     request.session["post_login_redirect"] = _local_path(redirect)
     callback_url = str(request.url_for("auth_callback"))
-    return await client.authorize_redirect(request, callback_url)
+    with _provider_metadata():
+        return await client.authorize_redirect(request, callback_url)
 
 
 @router.get("/callback", name="auth_callback")
@@ -94,7 +124,8 @@ async def callback(request: Request, session: SessionDep):
     """Handle the OIDC redirect back from the provider."""
     client = get_oauth().create_client(_PROVIDER)
     try:
-        token = await client.authorize_access_token(request)
+        with _provider_metadata():
+            token = await client.authorize_access_token(request)
     except OAuthError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

@@ -63,9 +63,9 @@ All settings accept nested env vars with the `CONDA_SERVER_` prefix and
 | `CONDA_SERVER_AUTH__SESSION_SECRET` | `change-me-in-production` | **Required.** Generate with `openssl rand -hex 32`. The server refuses to start with the default, or with fewer than 32 characters. |
 | `CONDA_SERVER_AUTH__SESSION_HTTPS_ONLY` | `true` | Set `false` only for plain-HTTP local dev. A weak session secret is then only a warning. |
 | `CONDA_SERVER_AUTH__INITIAL_ADMINS` | `[]` | JSON list of emails promoted to `admin` on first login. |
-| `CONDA_SERVER_AUTH__OIDC__ISSUER` | _unset_ | The discovery URL's parent — trailing slash matters if your IdP publishes it that way (Authentik does). |
+| `CONDA_SERVER_AUTH__OIDC__ISSUER` | _unset_ | The issuer exactly as the provider declares it in `<issuer>/.well-known/openid-configuration`; only a trailing slash makes no difference. An internal address that serves a document with another issuer is refused. |
 | `CONDA_SERVER_AUTH__OIDC__CLIENT_ID` | _unset_ | |
-| `CONDA_SERVER_AUTH__OIDC__CLIENT_SECRET` | _unset_ | |
+| `CONDA_SERVER_AUTH__OIDC__CLIENT_SECRET` | _unset_ | Sent percent-encoded in the `Authorization: Basic` header, as OAuth 2.0 demands (RFC 6749, section 2.3.1). |
 | `CONDA_SERVER_UPLOAD__MAX_FILE_BYTES` | `1 GiB` | Per-file cap on admin uploads. Decides how much [temporary disk space](#temporary-disk-space) is needed. |
 | `CONDA_SERVER_UPLOAD__MAX_TOTAL_BYTES` | `4 GiB` | Per-request cap across all files. A larger request gets a 413, before its body is read if it declares its length. |
 | `CONDA_SERVER_UPSTREAM__ALLOWED_INTERNAL` | `[]` | JSON list of internal hosts and networks users may browse and import from. See [Upstream addresses](#upstream-addresses). |
@@ -581,6 +581,7 @@ Symptoms you'll probably see at some point, and what they usually mean:
 | Reindex silently "completes" but the DB doesn't reflect the new upload | Check for `S3Credentials -> Mapping` conversion errors in the pod logs. |
 | `unknown subdir` on a page refresh of a deep URL like `/channels/foo/packages/bar` | The SPA fallback route isn't ordered after the repodata route. Shouldn't happen with the shipped app; verify nothing reordered it. |
 | OIDC `redirect_uri_mismatch` | uvicorn not started with `--proxy-headers`, or the `BASE_URL` env doesn't match the hostname the IdP sees. |
+| Sign-in answers 503, "the OIDC provider declares another issuer" | `AUTH__OIDC__ISSUER` isn't the `issuer` in the provider's discovery document, for example an internal address of the provider. The `oidc.issuer_mismatch` log line names both; set the declared one (a trailing slash makes no difference). |
 | Pod can't reach its own S3 endpoint | If the endpoint resolves to a private IP outside the cluster, add `hostAliases` pointing the hostname at your ingress controller. |
 
 ## Troubleshooting: browser file listing (CORS)

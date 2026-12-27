@@ -813,7 +813,7 @@ def _virtual_packages_for(subdirs: set[str]) -> list[rattler.GenericVirtualPacka
                 rattler.GenericVirtualPackage(
                     rattler.PackageName(name),
                     rattler.Version(version),
-                    build,
+                    rattler.BuildString(build),
                 )
             )
     return out
@@ -971,7 +971,7 @@ async def import_preview(
         item = PreviewItem(
             name=package_name_str(r.name),
             version=str(r.version),
-            build=r.build,
+            build=str(r.build),
             subdir=r.subdir,
             filename=r.file_name,
             size=r.size,
@@ -1423,8 +1423,12 @@ async def _import_one_package(
             raise ValueError(
                 f"archive version={str(index.version)!r} disagrees with filename {fn_version!r}"
             )
-        if index.build != fn_build:
-            raise ValueError(f"archive build={index.build!r} disagrees with filename {fn_build!r}")
+        # A BuildString never equals a str, whatever its text.
+        archive_build = str(index.build)
+        if archive_build != fn_build:
+            raise ValueError(
+                f"archive build={archive_build!r} disagrees with filename {fn_build!r}"
+            )
 
         size = os.path.getsize(tmp_path)
 

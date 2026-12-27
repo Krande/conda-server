@@ -646,6 +646,7 @@ async def test_reader_keeps_data_that_resembles_a_boundary(chunk, size):
         ('filename="é.conda"', "é.conda"),
         ("filename=plain.conda", "plain.conda"),
         ("filename*=UTF-8''%C3%A9%20x.conda", "é x.conda"),
+        ("filename=plain.conda; filename*=UTF-8''other.conda", "plain.conda"),
         ('filename=""', ""),
     ],
 )

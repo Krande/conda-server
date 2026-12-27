@@ -62,8 +62,10 @@ app:
   # "json" for log-aggregator-friendly output, "console" for human dev.
   logFormat: json
 
-  # OIDC discovery URL parent. Trailing slash matters if the IdP
-  # publishes endpoints with one (Authentik does).
+  # The issuer exactly as the provider declares it in
+  # <issuer>/.well-known/openid-configuration; only a trailing slash makes
+  # no difference. An internal address that serves a document with another
+  # issuer is refused.
   oidc:
     issuer: ""
     scopes: ["openid", "email", "profile"]

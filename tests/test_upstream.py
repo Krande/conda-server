@@ -14,6 +14,7 @@ from unittest.mock import patch
 import httpx
 import msgpack
 import pytest
+import rattler
 import zstandard
 from sqlalchemy import select
 
@@ -354,7 +355,7 @@ def _stub_index(name: str, version: str, build: str, subdir: str = "linux-64"):
     s = _Stub()
     s.name = name
     s.version = version
-    s.build = build
+    s.build = rattler.BuildString(build)
     s.subdir = subdir
     s.build_number = 0
     s.timestamp = None
@@ -609,7 +610,7 @@ def _stub_record(
 
     s.name = _Name(name)
     s.version = version  # str(_) just returns the string
-    s.build = build
+    s.build = rattler.BuildString(build)
     s.subdir = subdir
     s.file_name = f"{name}-{version}-{build}.conda"
     s.size = size
