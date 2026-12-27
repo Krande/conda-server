@@ -253,6 +253,14 @@ async def _abort_writer(key: str, writer: Any, exc: BaseException) -> None:
         log.warning("storage.abort_failed", key=key, error=str(abort_exc))
 
 
+#: Least that :meth:`ObstoreStorage.stream` hands on at once, except at the
+#: end of the object. Each download has one or two chunks in memory for as
+#: long as it runs, so obstore's default of 10 MiB adds up over concurrent
+#: clients. Much smaller chunks cost throughput: each is a trip through the
+#: event loop.
+STREAM_CHUNK = 256 * 1024
+
+
 class ObstoreStorage(Storage):
     """Unified wrapper over any obstore ObjectStore (S3, Azure, GCS, Local, Memory)."""
 
@@ -312,7 +320,7 @@ class ObstoreStorage(Storage):
 
     async def stream(self, key: str) -> AsyncIterator[bytes]:
         result = await obstore.get_async(self._store, key)
-        async for chunk in result.stream():
+        async for chunk in result.stream(min_chunk_size=STREAM_CHUNK):
             yield bytes(chunk)
 
     async def get_range(self, key: str, *, start: int, length: int) -> bytes:
