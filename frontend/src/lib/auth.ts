@@ -24,6 +24,9 @@ export function useCurrentUser() {
       }
     },
     staleTime: 60_000,
+    // Without a network, fail and say so instead of pausing with no answer.
+    networkMode: "always",
+    refetchOnReconnect: true,
   });
 
   return {
@@ -31,7 +34,11 @@ export function useCurrentUser() {
     isLoggedIn: !!query.data,
     isAdmin: query.data?.role === "admin",
     isLoading: query.isLoading,
+    // The request failed and no earlier answer is cached: neither signed in
+    // nor signed out. A failed background refetch keeps the known user.
+    isUnknown: query.data === undefined && query.isError,
     error: query.error,
+    refetch: query.refetch,
   };
 }
 
@@ -46,7 +53,29 @@ export function useLogout() {
   });
 }
 
+/**
+ * Reduce a return address to a path and query on this site, or "/". The
+ * server refuses other hosts as well. /login is refused because coming back
+ * to it after signing in would start the sign-in again, endlessly.
+ */
+function localReturnPath(target: string): string {
+  try {
+    const url = new URL(target, window.location.origin);
+    const isLocal =
+      target.startsWith("/") &&
+      url.origin === window.location.origin &&
+      !url.pathname.startsWith("//");
+    // Decoded and case-insensitive, as the router matches it.
+    const isLogin = /^\/login\/*$/i.test(decodeURIComponent(url.pathname));
+    return isLocal && !isLogin ? url.pathname + url.search : "/";
+  } catch {
+    return "/";
+  }
+}
+
 export function loginRedirectUrl(returnTo?: string): string {
-  const qs = returnTo ? `?redirect=${encodeURIComponent(returnTo)}` : "";
+  const qs = returnTo
+    ? `?redirect=${encodeURIComponent(localReturnPath(returnTo))}`
+    : "";
   return `/api/auth/login${qs}`;
 }
