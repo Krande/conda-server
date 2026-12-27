@@ -17,6 +17,7 @@ spec:
         {{- include "conda-server.dbSelectorLabels" . | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+      enableServiceLinks: false
       securityContext:
         # postgres image runs root → gosu drops to uid 70; fsGroup
         # makes the data PVC writable by that user.

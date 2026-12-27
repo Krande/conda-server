@@ -2,8 +2,10 @@ apiVersion: v2
 name: conda-server
 description: A modern, open-source conda package server built on the rattler ecosystem.
 type: application
-version: 0.1.0
-appVersion: "0.0.1"
+version: 0.2.0
+# The released image the chart installs by default. Written on release, see
+# version_variables in deputy.toml.
+appVersion: "0.10.0"
 home: https://github.com/Krande/conda-server
 sources:
   - https://github.com/Krande/conda-server

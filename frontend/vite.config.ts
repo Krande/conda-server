@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath, URL } from "node:url";
@@ -25,5 +26,9 @@ export default defineConfig({
   build: {
     outDir: "dist",
     sourcemap: true,
+  },
+  test: {
+    // Playwright owns e2e/*.spec.ts, which vitest's default pattern matches too.
+    include: ["src/**/*.test.{ts,tsx}"],
   },
 });
