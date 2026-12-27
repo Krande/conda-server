@@ -15,9 +15,8 @@ from fastapi import (
     APIRouter,
     BackgroundTasks,
     Depends,
-    File,
     HTTPException,
-    UploadFile,
+    Request,
     status,
 )
 from pydantic import BaseModel, Field
@@ -25,11 +24,20 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from conda_server import audit
+from conda_server.api.upload_body import (
+    FILE_SCHEMA,
+    FieldPart,
+    UploadBody,
+    missing_file,
+    multipart_openapi,
+    not_a_file,
+)
 from conda_server.auth import (
     AccessLevel,
     channel_access_level,
     current_user,
     current_user_optional,
+    recheck_channel_writer,
     require_admin,
     require_channel_owner,
     require_channel_writer,
@@ -558,13 +566,21 @@ async def _assert_not_last_owner(session, channel_id: int) -> None:
 # --- package upload / delete -------------------------------------------
 
 
-@router.post("/{name}/packages", status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "/{name}/packages",
+    status_code=status.HTTP_202_ACCEPTED,
+    openapi_extra=multipart_openapi(
+        "Body_upload_packages_api_channels__name__packages_post",
+        {"files": {"type": "array", "items": FILE_SCHEMA, "title": "Files"}},
+        required=["files"],
+    ),
+)
 async def upload_packages(
     name: str,
+    request: Request,
     session: SessionDep,
     user: Annotated[User, Depends(current_user)],
     channel: Annotated[Channel, Depends(require_channel_writer)],
-    files: Annotated[list[UploadFile], File()],
 ) -> dict[str, Any]:
     """Upload one or more .conda / .tar.bz2 archives into a channel.
 
@@ -586,36 +602,25 @@ async def upload_packages(
     Partial success is allowed: individual file errors are reported in
     the ``results`` array while successfully-stored files still land.
     The response is always 202 as long as the request was well-formed.
+
+    The body is read as it arrives, after the access checks, and access is
+    checked again before anything is published. If the body breaks off or
+    exceeds the limit, or access was withdrawn meanwhile, the archives not
+    published yet are discarded.
+    A large batch is published in groups, so earlier ones may be listed by
+    then; the error says how many.
     """
-    _ = name
     if channel.mirror_url:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="cannot upload to a mirror channel",
         )
-    if not files:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="no files uploaded",
-        )
-
     upload_cfg = get_settings().upload
-    # Cheap guard: sum the declared Content-Length values (via the
-    # SpooledTemporaryFile sizes populated by the multipart parser). If
-    # the aggregate already exceeds the request cap, reject before we
-    # touch disk. Individual-file limits are enforced during spooling.
-    declared_total = 0
-    for upload in files:
-        if upload.size is not None:
-            declared_total += upload.size
-    if declared_total > upload_cfg.max_total_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=(
-                f"request exceeds {upload_cfg.max_total_bytes // (1024 * 1024)} MiB "
-                f"aggregate upload limit"
-            ),
-        )
+    body = UploadBody(request, max_total_bytes=upload_cfg.max_total_bytes)
+    # Gives the connection back to the pool: the client decides how long the
+    # body takes. The session takes one again to publish; ``user`` and
+    # ``channel`` stay loaded, a commit doesn't expire them.
+    await session.commit()
 
     storage = get_storage()
     results: list[dict[str, Any]] = []
@@ -641,25 +646,33 @@ async def upload_packages(
                     _failed(entry, item.error)
             await record_uploads(session, user, channel, [entry for _, entry in pending])
 
+        # The client decided how long the body took; access may be withdrawn.
+        await recheck_channel_writer(request, name)
         await publish_staged(
             session, storage, channel, [item for item, _ in pending], before_commit=_record
         )
         pending.clear()
 
     try:
-        for upload in files:
-            filename = (upload.filename or "").strip()
+        async for part in body:
+            if part.name != "files":
+                continue
+            if isinstance(part, FieldPart):
+                raise not_a_file(part.value, "files", len(results))
+            filename = part.filename.strip()
             entry: dict[str, Any] = {"filename": filename}
             results.append(entry)
             try:
                 item = await stage_one_package(
-                    upload,
+                    part,
                     channel,
                     storage,
                     filename,
                     max_file_bytes=upload_cfg.max_file_bytes,
                     max_total_bytes=upload_cfg.max_total_bytes - running_total,
                 )
+            except HTTPException:
+                raise  # The body itself is refused, not this file.
             except Exception as exc:
                 _failed(entry, exc)
                 continue
@@ -667,10 +680,16 @@ async def upload_packages(
             pending.append((item, entry))
             if sum(staged.memory for staged, _ in pending) >= MAX_STAGED_MEMORY:
                 await _publish_pending()
+        if not results:
+            raise missing_file("files")
         if pending:
             await _publish_pending()
     except ChannelGone as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except HTTPException as exc:
+        if published := sum(1 for r in results if r.get("status") == "stored"):
+            exc.detail = f"{exc.detail}; {published} earlier file(s) are published"
+        raise
     finally:
         for item, _ in pending:
             await item.staged.abort()

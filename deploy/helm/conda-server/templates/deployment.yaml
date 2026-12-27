@@ -239,7 +239,12 @@ spec:
       {{- end }}
       volumes:
         - name: tmp
-          emptyDir: {}
+          {{- /* No tmpVolume at all after an upgrade with --reuse-values. */}}
+          emptyDir:
+            {{- with (.Values.tmpVolume | default dict).sizeLimit }}
+            sizeLimit: {{ . }}
+            {{- else }} {}
+            {{- end }}
         {{- if eq $localStorage "ephemeral" }}
         - name: packages
           emptyDir: {}

@@ -42,14 +42,17 @@ A modern, general-purpose conda server built on the [rattler](https://github.com
 
 ### `POST /api/channels/{channel}/packages` (upload)
 
-1. Spool each archive to a temp file (one at a time), reading its size,
-   sha256 and md5 as the bytes go past.
+1. Check access and the declared length, give the database connection back, and
+   only then read the body, part by part as it arrives. Spool each archive to a
+   temp file (one at a time), reading its size, sha256 and md5 as the bytes go
+   past. The limits hold while it is written.
 2. `py-rattler` reads `info/index.json` from the spooled file; the declared
    subdir decides where the artifact is stored. `info/about.json` is read from
    the same file, while it is still local and therefore free.
 3. Stream the archive into object storage, without making it visible at its key
    yet. No lock is held, however long the client or the transfer takes.
-4. Under the channel's write lock: check that the channel still exists and
+4. Check access again, since the client decides how long the body takes. Then,
+   under the channel's write lock: check that the channel still exists and
    whether the key is taken, make the archive visible, merge the new record into
    the subdir's `repodata.json` (+ `.zst`), upsert the `PackageVersion` row and
    commit. Two overlapping uploads of one filename, or an upload and a delete,

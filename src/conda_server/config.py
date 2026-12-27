@@ -78,7 +78,8 @@ class UploadSettings(Section):
 
     # Per-file cap. Rejected with a per-file "error" in the response.
     max_file_bytes: int = 1 * 1024 * 1024 * 1024  # 1 GiB
-    # Whole-request cap. Rejected with 413 before the first file spools.
+    # Whole-request cap. Rejected with 413: before the body is read if its
+    # Content-Length says so, else as soon as the files exceed it.
     max_total_bytes: int = 4 * 1024 * 1024 * 1024  # 4 GiB
 
 
