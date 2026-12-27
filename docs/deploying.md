@@ -66,8 +66,8 @@ All settings accept nested env vars with the `CONDA_SERVER_` prefix and
 | `CONDA_SERVER_AUTH__OIDC__ISSUER` | _unset_ | The discovery URL's parent — trailing slash matters if your IdP publishes it that way (Authentik does). |
 | `CONDA_SERVER_AUTH__OIDC__CLIENT_ID` | _unset_ | |
 | `CONDA_SERVER_AUTH__OIDC__CLIENT_SECRET` | _unset_ | |
-| `CONDA_SERVER_UPLOAD__MAX_FILE_BYTES` | `1 GiB` | Per-file cap on admin uploads. |
-| `CONDA_SERVER_UPLOAD__MAX_TOTAL_BYTES` | `4 GiB` | Per-request cap across all files. |
+| `CONDA_SERVER_UPLOAD__MAX_FILE_BYTES` | `1 GiB` | Per-file cap on admin uploads. Decides how much [temporary disk space](#temporary-disk-space) is needed. |
+| `CONDA_SERVER_UPLOAD__MAX_TOTAL_BYTES` | `4 GiB` | Per-request cap across all files. A larger request gets a 413, before its body is read if it declares its length. |
 | `CONDA_SERVER_UPSTREAM__ALLOWED_INTERNAL` | `[]` | JSON list of internal hosts and networks users may browse and import from. See [Upstream addresses](#upstream-addresses). |
 | `CONDA_SERVER_LOGGING__FORMAT` | `json` | `json` or `console`. |
 | `CONDA_SERVER_LOGGING__LEVEL` | `INFO` | Lowest level written, for uvicorn's access log and the other libraries too. The server logs to stdout, CLI commands to stderr. |
@@ -301,6 +301,38 @@ controller's external IP via a split-horizon or private DNS setup), add
 a `hostAliases` entry to the pod spec pointing the hostname at the
 ingress controller's cluster IP. Otherwise the server can't reach the
 OIDC issuer for discovery.
+
+Let the proxy speak HTTP/1.1 with keep-alive to the server. An upload that
+is refused (401, 403, 413) is answered before its body was read. On a
+connection that closes after the answer (HTTP/1.0, or `Connection: close`,
+the default towards upstreams in many nginx versions) the rest of the body can
+then cause a reset, and the client may see that instead of the status. For
+nginx: `proxy_http_version 1.1;` and `proxy_set_header Connection "";`.
+
+## Temporary disk space
+
+An archive is kept in the temp directory (`TMPDIR`, else `/tmp`) while it is
+checked and sent to object storage. The space needed at the busiest moment is
+
+```
+(uploads at once + 4 x import jobs at once + reindexes at once) x MAX_FILE_BYTES + 2 GiB
+```
+
+An upload request keeps one archive there at a time, however many it brings,
+and an import job downloads four at once. The 2 GiB are for upstream repodata
+during import previews. The body of a request is only read once its sender is
+known to have write access to the channel.
+
+The Helm chart limits the volume with `tmpVolume.sizeLimit`, `10Gi` by
+default: four uploads and one import job at once, with files of 1 GiB.
+Kubernetes evicts a pod that exceeds the limit, which breaks off everything it
+is doing, so raise it along with `app.uploadMaxFileBytes` or when more happens
+at once. If you write your own manifests, set `sizeLimit` on the `emptyDir` for
+`/tmp`: without it, a full node evicts pods, not necessarily this one.
+
+With `storage.backend=local` the packages are on a volume of their own and
+don't count here. If that is an `emptyDir` too
+(`storage.persistence.enabled=false`), an eviction loses them.
 
 ## Upstream addresses
 

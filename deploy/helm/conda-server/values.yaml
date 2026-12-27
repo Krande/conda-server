@@ -36,7 +36,8 @@ app:
   # to start with a weak sessionSecret; when false it logs a warning.
   sessionHttpsOnly: true
 
-  # Per-file and per-request size caps for admin uploads.
+  # Per-file and per-request size caps for admin uploads. With a larger
+  # per-file cap, raise tmpVolume.sizeLimit too.
   uploadMaxFileBytes: 1073741824     # 1 GiB
   uploadMaxTotalBytes: 4294967296    # 4 GiB
 
@@ -194,6 +195,28 @@ resources:
   limits:
     cpu: "1"
     memory: 3Gi
+
+# ---------------------------------------------------------------------
+# Temporary volume (/tmp) of the API pod. An archive is there while it is
+# checked and sent to storage. At most, each of these keeps this many files
+# of up to app.uploadMaxFileBytes:
+#   an upload request 1, a running import job 4, a running reindex 1
+# plus about 2 GiB for upstream repodata during import previews.
+#
+# The default fits 4 uploads and 1 import job at once, with files of 1 GiB:
+#   (4 + 4) x 1 GiB + 2 GiB
+#
+# Kubernetes EVICTS a pod that exceeds the limit, which breaks off all its
+# requests and jobs, so size it for the busiest moment. It is a limit and
+# not a reservation: the node needs that much free disk. "" sets no limit;
+# a full node then evicts pods, not necessarily this one.
+#
+# Packages of storage.backend=local are on a volume of their own and don't
+# count here. But with storage.persistence.enabled=false an eviction loses
+# them.
+# ---------------------------------------------------------------------
+tmpVolume:
+  sizeLimit: 10Gi
 
 # ---------------------------------------------------------------------
 # Pod-spec extras
