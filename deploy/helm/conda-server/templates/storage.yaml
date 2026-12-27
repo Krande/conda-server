@@ -1,0 +1,22 @@
+{{- $p := .Values.storage.persistence | default dict }}
+{{- if and (has (include "conda-server.localStorage" .) (list "single" "shared")) (not $p.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "conda-server.packagesClaim" . }}
+  labels:
+    {{- include "conda-server.labels" . | nindent 4 }}
+  annotations:
+    # These are the packages: `helm uninstall`, or an upgrade that no longer
+    # uses this claim, leaves it in place. Delete it by hand.
+    "helm.sh/resource-policy": keep
+spec:
+  accessModes:
+    {{- toYaml ($p.accessModes | default (list "ReadWriteOnce")) | nindent 4 }}
+  {{- with $p.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $p.size | default "10Gi" }}
+{{- end }}

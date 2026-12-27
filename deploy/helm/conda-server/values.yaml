@@ -16,6 +16,8 @@ imagePullSecrets: []
 
 # Number of API pods. Safe to scale once Postgres + S3 are externalised
 # (the bundled Postgres is single-pod, but the API itself is stateless).
+# More than one is refused with storage.backend=local on a volume that
+# pods can't share; see storage.persistence.
 replicas: 1
 
 # ---------------------------------------------------------------------
@@ -34,7 +36,8 @@ app:
   # to start with a weak sessionSecret; when false it logs a warning.
   sessionHttpsOnly: true
 
-  # Per-file and per-request size caps for admin uploads.
+  # Per-file and per-request size caps for admin uploads. With a larger
+  # per-file cap, raise tmpVolume.sizeLimit too.
   uploadMaxFileBytes: 1073741824     # 1 GiB
   uploadMaxTotalBytes: 4294967296    # 4 GiB
 
@@ -100,10 +103,29 @@ externalDatabase:
 # ---------------------------------------------------------------------
 storage:
   backend: local                # local | s3 | azure | gcs
-  url: "/data"                  # path for local, s3://bucket for S3
+  # local: an absolute path; s3: s3://bucket; gcs: gs://bucket;
+  # azure: az://container, or https://<account>.blob.core.windows.net/container
+  # when secrets.values.s3AccessKeyId doesn't name the account.
+  url: "/data"
   endpoint: ""                  # Required for non-AWS S3 (e.g. https://garage-s3.example.com)
   region: ""                    # us-east-1 is a safe self-hosted default
   presignTtlSeconds: 900
+  # Volume for backend=local, mounted at storage.url. Not used otherwise.
+  persistence:
+    # false keeps the packages in an emptyDir: they are LOST whenever the
+    # pod is replaced. Only for throwaway installs.
+    enabled: true
+    size: 10Gi
+    # Empty uses the cluster's default storage class.
+    storageClassName: ""
+    # With ReadWriteOnce the chart allows one replica and stops the old pod
+    # before it starts the new one. For more replicas use ReadWriteMany (if
+    # the storage class has it) or, better, object storage. Set it for an
+    # existingClaim too: the chart can't see what that claim allows.
+    accessModes: [ReadWriteOnce]
+    # Name of a claim you made yourself; the chart then creates none. The
+    # server runs as user and group 1001.
+    existingClaim: ""
 
 # ---------------------------------------------------------------------
 # Secrets
@@ -122,6 +144,11 @@ secrets:
     oidcClientId: ""
     oidcClientSecret: ""
     dbPassword: ""              # Used by both bundled + external pg via $(VAR) substitution.
+    # Credentials of every object storage, not only s3. All optional: left
+    # empty, the pod's own cloud identity is used.
+    #   s3:    access key id + secret access key
+    #   azure: storage account name + account key
+    #   gcs:   s3SecretAccessKey only, the service-account JSON itself
     s3AccessKeyId: ""
     s3SecretAccessKey: ""
 
@@ -170,6 +197,28 @@ resources:
     memory: 3Gi
 
 # ---------------------------------------------------------------------
+# Temporary volume (/tmp) of the API pod. An archive is there while it is
+# checked and sent to storage. At most, each of these keeps this many files
+# of up to app.uploadMaxFileBytes:
+#   an upload request 1, a running import job 4, a running reindex 1
+# plus about 2 GiB for upstream repodata during import previews.
+#
+# The default fits 4 uploads and 1 import job at once, with files of 1 GiB:
+#   (4 + 4) x 1 GiB + 2 GiB
+#
+# Kubernetes EVICTS a pod that exceeds the limit, which breaks off all its
+# requests and jobs, so size it for the busiest moment. It is a limit and
+# not a reservation: the node needs that much free disk. "" sets no limit;
+# a full node then evicts pods, not necessarily this one.
+#
+# Packages of storage.backend=local are on a volume of their own and don't
+# count here. But with storage.persistence.enabled=false an eviction loses
+# them.
+# ---------------------------------------------------------------------
+tmpVolume:
+  sizeLimit: 10Gi
+
+# ---------------------------------------------------------------------
 # Pod-spec extras
 # ---------------------------------------------------------------------
 podAnnotations: {}
@@ -196,9 +245,12 @@ networkPolicy:
     - traefik
 
 # ---------------------------------------------------------------------
-# Migration Job — runs `alembic upgrade head` as a Helm pre-install/
-# pre-upgrade hook so the API pod doesn't crash-loop while the schema
-# is behind. Disable if you run alembic out of band.
+# Migrations — `alembic upgrade head` before the new API pods serve.
+# With an external database and secrets.existingSecret it runs as a Helm
+# pre-install/pre-upgrade hook Job. When the chart creates the Secret or
+# Postgres, which don't exist yet at that point, it runs in an init
+# container of the API pod instead. `enabled: false` turns off both: use
+# it if you run alembic out of band. backoffLimit is for the Job only.
 # ---------------------------------------------------------------------
 migrationJob:
   enabled: true
@@ -245,6 +297,10 @@ blobCors:
 # ---------------------------------------------------------------------
 k8up:
   enabled: false
+  # Image with the pg_dump that dumps the database, bundled or external.
+  # Empty uses postgresql.image. pg_dump refuses a server newer than itself,
+  # so set e.g. postgres:17-alpine for an external Postgres 17.
+  image: ""
   # restic repo password Secret + REST credentials Secret. Names must
   # match what the cluster's k8up operator expects (override to match
   # your own naming convention).

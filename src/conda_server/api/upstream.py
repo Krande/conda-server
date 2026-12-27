@@ -26,7 +26,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import dataclass
 from typing import Annotated, Any
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 import msgpack
@@ -40,6 +42,7 @@ from conda_server.db import SessionDep
 from conda_server.logging import get_logger
 from conda_server.models import Package, PackageVersion, User
 from conda_server.upstream_client import get_upstream_client
+from conda_server.versions import sort_versions
 
 router = APIRouter(prefix="/upstream", tags=["upstream"])
 log = get_logger(__name__)
@@ -101,37 +104,81 @@ class UpstreamVersionsResult(BaseModel):
     truncated: bool
 
 
+@dataclass(frozen=True)
+class _ShardsIndex:
+    """What browsing needs of a CEP-16 shards index."""
+
+    # Package name to the 32-byte sha256 of its shard.
+    shards: dict[bytes, bytes]
+    # ``info.shards_base_url`` as the upstream wrote it. Unchecked: a search
+    # doesn't use it, so a bad one must not fail there.
+    shards_base_url: Any
+
+
 # In-process TTL cache for the shards index. Keyed by (url, subdir);
 # each pod has its own cache. Crude but fine for the cardinality of
 # upstream channels an operator browses (typically one).
-_shards_cache: dict[tuple[str, str], tuple[float, dict[bytes, bytes]]] = {}
+_shards_cache: dict[tuple[str, str], tuple[float, _ShardsIndex]] = {}
 _shards_cache_lock = asyncio.Lock()
 
 
 def _normalize_url(url: str) -> str:
-    return url.strip().rstrip("/")
+    """The upstream URL as used in requests and answers; 400 unless http(s)."""
+    upstream_url = url.strip().rstrip("/")
+    if not upstream_url.startswith(("http://", "https://")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="upstream url must be http(s)://",
+        )
+    return upstream_url
 
 
 def _shards_index_url(upstream_url: str, subdir: str) -> str:
     return f"{upstream_url}/{subdir}/repodata_shards.msgpack.zst"
 
 
-def _shard_url(upstream_url: str, subdir: str, sha_hex: str) -> str:
-    return f"{upstream_url}/{subdir}/{sha_hex}.msgpack.zst"
+def _shard_url(upstream_url: str, subdir: str, shards_base_url: Any, sha_hex: str) -> str:
+    """URL of a shard, given the index's ``info.shards_base_url``.
+
+    That one is relative to the index, so to the subdir, or absolute, possibly
+    on another host. Absent or empty means the subdir itself. As in rattler, it
+    names a directory with or without a trailing slash.
+
+    It comes from the upstream, so only http(s) is accepted. Whether the host
+    may be contacted is up to the upstream client.
+    """
+    subdir_url = f"{upstream_url}/{subdir}/"
+    try:
+        parts = urlsplit(urljoin(subdir_url, (shards_base_url or b"").decode("utf-8")))
+        netloc = parts.netloc
+        if netloc != urlsplit(subdir_url).netloc:
+            # Credentials are only ever the ones in the user's own URL.
+            netloc = netloc.rpartition("@")[2]
+        path = f"{parts.path.removesuffix('/')}/{sha_hex}.msgpack.zst"
+        url = httpx.URL(urlunsplit((parts.scheme, netloc, path, "", "")))
+        usable = url.scheme in ("http", "https") and bool(url.host)
+    except (AttributeError, ValueError, httpx.InvalidURL):
+        usable = False
+    if not usable:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="upstream shards index has an invalid shards_base_url",
+        )
+    return str(url)
 
 
 def _decode_msgpack_zst(blob: bytes) -> Any:
     """Decompress + msgpack-decode a CEP-16 shard or shards index."""
-    raw = zstandard.ZstdDecompressor().decompress(blob)
+    # Not ``decompress()``: that needs the content size in the frame header,
+    # and rattler-index writes frames without it.
+    raw = zstandard.ZstdDecompressor().decompressobj().decompress(blob)
     return msgpack.unpackb(raw, raw=True)
 
 
-async def _fetch_shards_index(upstream_url: str, subdir: str) -> dict[bytes, bytes]:
+async def _fetch_shards_index(upstream_url: str, subdir: str) -> _ShardsIndex:
     """Cached fetch of an upstream's CEP-16 shards index.
 
-    Returns the ``shards`` map (package-name bytes → 32-byte sha hash).
-    Other fields in the index file aren't needed for search. Cache TTL
-    bounds drift; on miss we fetch fresh.
+    Cache TTL bounds drift; on miss we fetch fresh.
     """
     key = (upstream_url, subdir)
     now = time.monotonic()
@@ -171,14 +218,19 @@ async def _fetch_shards_index(upstream_url: str, subdir: str) -> dict[bytes, byt
             detail="upstream shards index is malformed",
         )
 
+    info = decoded.get(b"info")
+    index = _ShardsIndex(
+        shards=shards,
+        shards_base_url=info.get(b"shards_base_url") if isinstance(info, dict) else None,
+    )
+
     async with _shards_cache_lock:
-        _shards_cache[key] = (now, shards)
-    return shards
+        _shards_cache[key] = (now, index)
+    return index
 
 
-async def _fetch_shard(upstream_url: str, subdir: str, sha_hex: str) -> dict[str, Any] | None:
+async def _fetch_shard(url: str) -> dict[str, Any] | None:
     """Fetch + decode one per-name shard. Returns None on 404."""
-    url = _shard_url(upstream_url, subdir, sha_hex)
     client = get_upstream_client()
     try:
         resp = await client.get(url)
@@ -213,13 +265,8 @@ async def upstream_search(
     if subdir not in VALID_SUBDIRS:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid subdir")
     upstream_url = _normalize_url(url)
-    if not upstream_url.startswith(("http://", "https://")):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="upstream url must be http(s)://",
-        )
 
-    shards = await _fetch_shards_index(upstream_url, subdir)
+    shards = (await _fetch_shards_index(upstream_url, subdir)).shards
     needle = name.strip().lower().encode("utf-8")
 
     matched_names: list[str] = []
@@ -279,8 +326,8 @@ async def upstream_versions(
     # missing channel doesn't depend on the package or the upstream.
     target = await visible_channel_or_404(session, target_channel, user) if target_channel else None
 
-    shards = await _fetch_shards_index(upstream_url, subdir)
-    sha_bytes = shards.get(name.encode("utf-8"))
+    index = await _fetch_shards_index(upstream_url, subdir)
+    sha_bytes = index.shards.get(name.encode("utf-8"))
     if sha_bytes is None:
         return UpstreamVersionsResult(
             upstream_url=upstream_url,
@@ -289,7 +336,9 @@ async def upstream_versions(
             versions=[],
             truncated=False,
         )
-    shard = await _fetch_shard(upstream_url, subdir, sha_bytes.hex())
+    shard = await _fetch_shard(
+        _shard_url(upstream_url, subdir, index.shards_base_url, sha_bytes.hex())
+    )
     if shard is None:
         return UpstreamVersionsResult(
             upstream_url=upstream_url,
@@ -322,10 +371,7 @@ async def upstream_versions(
                     constrains=_str_list(info.get(b"constrains")),
                 )
             )
-    out.sort(
-        key=lambda v: (v.version, v.build_number, v.build),
-        reverse=True,
-    )
+    out = sort_versions(out)
     truncated = len(out) > _MAX_VERSIONS_PER_PACKAGE
     out = out[:_MAX_VERSIONS_PER_PACKAGE]
 
