@@ -14,7 +14,7 @@ from obstore.store import LocalStore, MemoryStore
 
 from conda_server import storage as storage_module
 from conda_server.config import StorageSettings
-from conda_server.storage import ObstoreStorage, build_storage
+from conda_server.storage import STREAM_CHUNK, ObstoreStorage, build_storage
 
 
 @pytest.fixture
@@ -185,3 +185,15 @@ async def test_writers_bound_the_parts_in_flight(mem_storage: ObstoreStorage, mo
     monkeypatch.setattr(storage_module.obstore, "open_writer_async", _open)
     await mem_storage.put_stream("a.conda", _pieces(3000))
     assert opened == [(10 << 20, 4)]
+
+
+async def test_stream_yields_small_chunks(tmp_path):
+    """A download has a chunk in memory for as long as its client takes."""
+    storage = ObstoreStorage(LocalStore(str(tmp_path)), supports_signing=False)
+    data = bytes(range(256)) * (8 * STREAM_CHUNK // 256)
+    await storage.put("large", data)
+
+    chunks = [chunk async for chunk in storage.stream("large")]
+
+    assert b"".join(chunks) == data
+    assert max(map(len, chunks)) < 2 * STREAM_CHUNK

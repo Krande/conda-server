@@ -47,6 +47,7 @@ pixi run -e dev frontend-build
 | `pixi run -e dev format` | `ruff format` over `src` and `tests` |
 | `pixi run -e dev typecheck` | mypy |
 | `pixi run -e dev frontend-lint` | ESLint over the SPA |
+| `pixi run -e dev frontend-test` | vitest unit tests: `frontend/src/**/*.test.ts` |
 | `pixi run -e dev e2e` | Playwright smoke tests: builds the SPA, starts a backend on :8001, runs `frontend/e2e/` |
 
 The e2e suite needs a browser once per machine: `pixi run -e dev e2e-install`.
@@ -188,7 +189,8 @@ Helm chart for Kubernetes ships in
 Releases are cut by merging a PR into `main`. The
 [`tag-on-pr-merge`](./.github/workflows/tag-on-pr-merge.yaml) workflow hands
 the decision to [deputy](https://github.com/Krande/deputy), which reads the
-PR's `release-*` label, bumps the version in `pyproject.toml`, tags `vX.Y.Z`
+PR's `release-*` label, bumps the version in `pyproject.toml` and
+the Helm chart's `appVersion`, tags `vX.Y.Z`
 and cuts a GitHub Release. The tag triggers
 [`build-and-push`](./.github/workflows/build-and-push.yaml), which publishes
 the image as `:X.Y.Z`, `:X.Y`, `:latest` and `:sha-<short>`. Repo-specific

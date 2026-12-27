@@ -145,7 +145,9 @@ export function MobileMenu({
             <Button
               className="w-full"
               onClick={() => {
-                window.location.href = loginRedirectUrl(window.location.pathname);
+                window.location.href = loginRedirectUrl(
+                  window.location.pathname + window.location.search,
+                );
               }}
             >
               Sign in
