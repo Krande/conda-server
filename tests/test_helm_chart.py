@@ -188,6 +188,25 @@ def test_storage_credentials_reach_the_backends_that_read_them(backend, url, exp
     assert all(v["valueFrom"]["secretKeyRef"]["optional"] for v in keys.values())
 
 
+@needs_helm
+@pytest.mark.parametrize("persistence", ["true", "false"])
+@pytest.mark.parametrize(
+    ("sets", "expected"),
+    [
+        ((), {"sizeLimit": "10Gi"}),
+        (("tmpVolume.sizeLimit=25Gi",), {"sizeLimit": "25Gi"}),
+        (("tmpVolume.sizeLimit=",), {}),
+        # What --reuse-values leaves behind from before the key existed.
+        (("tmpVolume=null",), {}),
+    ],
+)
+def test_temporary_volume_limit(sets, expected, persistence):
+    docs = render(*LOCAL, f"storage.persistence.enabled={persistence}", *sets)
+    volumes = {v["name"]: v for v in pod_spec(docs)["volumes"]}
+    assert volumes["tmp"]["emptyDir"] == expected
+    assert "packages" in volumes
+
+
 def _dump(docs: dict) -> tuple[str, dict[str, dict]]:
     spec = docs["PreBackupPod", "rel-conda-server-db-dump"]["spec"]
     return spec["backupCommand"], env(spec["pod"]["spec"]["containers"][0])
