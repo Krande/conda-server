@@ -81,6 +81,7 @@ from conda_server.models import (
     User,
 )
 from conda_server.package_about import read_package_about
+from conda_server.package_values import check_package_name, check_package_values
 from conda_server.publish import (
     MAX_STAGED_MEMORY,
     UPLOAD_CHUNK,
@@ -730,7 +731,8 @@ async def record_uploads(
 
 class ImportItem(BaseModel):
     subdir: str = Field(..., max_length=32)
-    filename: str = Field(..., max_length=512)
+    # Postgres can't store a NUL character, not even in the job's progress.
+    filename: str = Field(..., max_length=512, pattern=r"^[^\x00]*$")
 
 
 class ImportRequest(BaseModel):
@@ -1102,8 +1104,11 @@ async def import_packages(
     distinct_names: set[str] = set()
     for item in payload.packages:
         parsed = parse_conda_filename(item.filename)
-        if parsed is not None:
-            distinct_names.add(parsed[0])
+        # A name no row can hold fails its own item in the job, not the request.
+        with contextlib.suppress(ValueError):
+            if parsed is not None:
+                check_package_name(parsed[0])
+                distinct_names.add(parsed[0])
     for pkg_name in distinct_names:
         await _get_or_create_package_row(session, channel.id, pkg_name)
     await session.commit()
@@ -1433,6 +1438,7 @@ async def _import_one_package(
             )
         if index.build != fn_build:
             raise ValueError(f"archive build={index.build!r} disagrees with filename {fn_build!r}")
+        check_package_values(archive_name, index, filename)
 
         size = os.path.getsize(tmp_path)
 

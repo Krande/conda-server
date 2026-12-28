@@ -52,6 +52,7 @@ from conda_server.metrics import REINDEX_DURATION, REINDEX_RUNS, UPLOAD_BYTES, U
 from conda_server.mirror_listing import parse_conda_filename
 from conda_server.models import Channel
 from conda_server.package_about import PackageAbout, read_package_about
+from conda_server.package_values import check_package_values
 from conda_server.storage import WRITER_MEMORY, StagedObject, Storage
 
 log = get_logger(__name__)
@@ -271,6 +272,7 @@ async def stage_one_package(
         subdir = index.subdir
         if subdir not in VALID_SUBDIRS:
             raise ValueError(f"archive declares subdir={subdir!r}, not a known conda subdir")
+        check_package_values(package_name_str(index.name), index, filename)
 
         key = f"{channel.storage_prefix.strip('/')}/{subdir}/{filename}"
 

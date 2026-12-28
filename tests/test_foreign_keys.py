@@ -260,7 +260,14 @@ async def _import_while(seeded, local_storage, monkeypatch, action) -> None:
     """Import two files, with ``action`` happening during the first."""
 
     def _index(path):
-        return SimpleNamespace(name="pkg-b", version="1.0.0", build="h0", subdir="linux-64")
+        return SimpleNamespace(
+            name="pkg-b",
+            version="1.0.0",
+            build="h0",
+            subdir="linux-64",
+            build_number=0,
+            timestamp=None,
+        )
 
     monkeypatch.setattr(channels_api.rattler.IndexJson, "from_package_archive", _index)
     monkeypatch.setattr(channels_api, "_IMPORT_CONCURRENCY", 1)
