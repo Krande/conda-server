@@ -87,6 +87,12 @@ before answering.
    rewritten (`_repair_drifted_records`).
 6. `Channel.repodata_updated_at` bumped to invalidate caches.
 
+A mirror channel is refused before step 2, by `run_reindex` and so for every
+caller: its index is the upstream's, and one rebuilt from storage would list
+only the archives cached so far while its new time stamp made it count as
+fresh. Uploads, imports, package deletes and the metadata backfill job are
+refused on a mirror too.
+
 **Reindexing must not scale in disk with the size of the channel.** The
 tempting implementation of the generic route — mirror every artifact into a
 temp directory and point `index_fs` at it — holds the whole channel on

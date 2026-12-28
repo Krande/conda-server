@@ -20,10 +20,13 @@ async def app():
     from conda_server.app import create_app
     from conda_server.config import reset_settings
     from conda_server.db import Base, configure_engine, dispose_engine
+    from conda_server.issue_report.reporter import reporter
     from conda_server.storage import reset_storage
 
     reset_settings()
     reset_storage()
+    # Its queue stays bound to the event loop of the test that last ran its worker.
+    reporter.reset()
     # Each test gets a fresh in-memory SQLite engine so schema state doesn't leak.
     engine = configure_engine("sqlite+aiosqlite:///:memory:")
 

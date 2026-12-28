@@ -53,6 +53,8 @@ import rattler
 import zstandard
 
 from conda_server.logging import get_logger
+from conda_server.models import PackageVersion
+from conda_server.package_values import text_limit
 
 log = get_logger(__name__)
 
@@ -63,7 +65,13 @@ _ABOUT_MEMBER = "info/about.json"
 #: a document, so the stored value is clipped. Summaries are short by
 #: convention but clipped too, defensively.
 MAX_DESCRIPTION_CHARS = 8192
-MAX_SUMMARY_CHARS = 2048
+MAX_SUMMARY_CHARS = text_limit(PackageVersion.summary)
+
+#: A cut URL leads somewhere else, so one that is longer is left out.
+MAX_URL_CHARS = min(
+    text_limit(column)
+    for column in (PackageVersion.doc_url, PackageVersion.home, PackageVersion.dev_url)
+)
 
 #: Guard on the info tarball inside a ``.conda``. A legitimate one is a
 #: few KB; anything past this is a malformed or hostile archive and we
@@ -215,7 +223,11 @@ def parse_about_json(raw: bytes) -> PackageAbout:
 
     rattler models the three URL fields as *lists* — a recipe may name
     several homepages — while the page has room for one link each, so we
-    take the first and drop the rest.
+    take the first that fits its column and drop the rest.
+
+    Whatever the archive says here, the result can be stored: an over-long
+    URL is dropped, long text is cut, and NUL characters, which Postgres
+    refuses in any text, are removed.
     """
     try:
         about = rattler.AboutJson.from_str(raw.decode("utf-8", errors="replace"))
@@ -233,25 +245,21 @@ def parse_about_json(raw: bytes) -> PackageAbout:
 
 
 def _first_url(value: object) -> str | None:
-    """First entry of a rattler URL list, as a plain string."""
-    if value is None:
-        return None
-    if isinstance(value, str):
-        return value or None
-    if isinstance(value, list | tuple):
-        for item in value:
-            text = str(item).strip()
-            if text:
-                return text
-        return None
-    text = str(value).strip()
-    return text or None
+    """First entry of a rattler URL list that can be stored, as a plain string."""
+    for item in value if isinstance(value, list | tuple) else [value]:
+        text = _plain_text(item)
+        if text and len(text) <= MAX_URL_CHARS:
+            return text
+    return None
+
+
+def _plain_text(value: object) -> str:
+    """``value`` as text without NUL characters; empty for ``None``."""
+    return "" if value is None else str(value).replace("\x00", "").strip()
 
 
 def _clip(value: object, limit: int) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
+    text = _plain_text(value)
     if not text:
         return None
     if len(text) <= limit:

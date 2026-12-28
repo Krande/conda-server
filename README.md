@@ -120,7 +120,8 @@ file remembers the URL it came from.
 
 A **mirror** channel is the other way to get at an upstream: it proxies the
 whole of it, and caches each package the first time a client pulls it through
-this server. Nobody uploads to a mirror.
+this server. Nobody uploads to a mirror, imports into it, deletes packages from
+it or reindexes it: its index is always the upstream's.
 
 ## Channels and access
 

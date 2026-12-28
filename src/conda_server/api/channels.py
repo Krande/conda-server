@@ -81,11 +81,13 @@ from conda_server.models import (
     User,
 )
 from conda_server.package_about import read_package_about
+from conda_server.package_values import check_package_name, check_package_values
 from conda_server.publish import (
     MAX_STAGED_MEMORY,
     UPLOAD_CHUNK,
     VALID_SUBDIRS,
     ChannelGone,
+    MirrorChannel,
     PackageExists,
     StagedPackage,
     channel_is_gone,
@@ -361,8 +363,15 @@ async def trigger_reindex(
     those a routine pass already suspects. It reads the whole channel, so
     it is the deliberate repair for an index known to be wrong, not
     something to schedule.
+
+    Mirror channels are rejected because their index is the upstream's.
     """
     _ = name
+    if channel.mirror_url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="cannot reindex a mirror channel",
+        )
     await audit.record(
         session,
         user,
@@ -722,7 +731,8 @@ async def record_uploads(
 
 class ImportItem(BaseModel):
     subdir: str = Field(..., max_length=32)
-    filename: str = Field(..., max_length=512)
+    # Postgres can't store a NUL character, not even in the job's progress.
+    filename: str = Field(..., max_length=512, pattern=r"^[^\x00]*$")
 
 
 class ImportRequest(BaseModel):
@@ -1094,8 +1104,11 @@ async def import_packages(
     distinct_names: set[str] = set()
     for item in payload.packages:
         parsed = parse_conda_filename(item.filename)
-        if parsed is not None:
-            distinct_names.add(parsed[0])
+        # A name no row can hold fails its own item in the job, not the request.
+        with contextlib.suppress(ValueError):
+            if parsed is not None:
+                check_package_name(parsed[0])
+                distinct_names.add(parsed[0])
     for pkg_name in distinct_names:
         await _get_or_create_package_row(session, channel.id, pkg_name)
     await session.commit()
@@ -1429,6 +1442,7 @@ async def _import_one_package(
             raise ValueError(
                 f"archive build={archive_build!r} disagrees with filename {fn_build!r}"
             )
+        check_package_values(archive_name, index, filename)
 
         size = os.path.getsize(tmp_path)
 
@@ -1875,6 +1889,9 @@ async def _reindex_background(channel_name: str, verify: bool = False) -> None:
     """
     try:
         await run_reindex_by_name(channel_name, get_storage(), verify=verify)
+    except MirrorChannel as exc:
+        # Deleted and created again as a mirror since this was queued.
+        log.warning("reindex.refused", channel=channel_name, error=str(exc))
     except Exception as exc:
         report_exception(exc, kind="reindex", where="reindex")
         log.exception("reindex.failed", channel=channel_name, error=str(exc))

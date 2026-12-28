@@ -375,6 +375,32 @@ async def test_preview_refuses_shards_at_a_refused_address(app, client, network,
     assert set(network.connected) == {PUBLIC}
 
 
+@pytest.mark.parametrize("redirected", [False, True])
+async def test_browsing_refuses_shards_at_a_loopback_address(
+    app, client, network, local_server, redirected
+):
+    """The answer is the one an upstream URL with that address gets."""
+    await _seed_user("user")
+    network.names["public.example"] = [[PUBLIC]]
+    public = f"http://public.example:{local_server.port}"
+    loopback = f"http://127.0.0.1:{local_server.port}"
+    index, shards = _shards_index(
+        {"demo": _shard_for("demo", [{"version": "1.0", "build": "0", "subdir": "linux-64"}])},
+        f"{public}/moved/" if redirected else f"{loopback}/s/",
+    )
+    local_server.objects["/c/linux-64/repodata_shards.msgpack.zst"] = index
+    ((digest, shard),) = shards.items()
+    local_server.objects[f"/s/{digest}.msgpack.zst"] = shard
+    local_server.redirects[f"/moved/{digest}.msgpack.zst"] = f"{loopback}/s/{digest}.msgpack.zst"
+
+    direct = await _browse(client, "versions", f"{loopback}/c")
+    resp = await _browse(client, "versions", f"{public}/c")
+    assert resp.status_code == direct.status_code == 400
+    assert resp.json() == direct.json()
+    assert set(network.connected) == {PUBLIC}
+    assert f"/s/{digest}.msgpack.zst" not in local_server.requests
+
+
 @pytest.mark.parametrize("entry", ["Internal.example.", "10.0.0.0/8", "10.0.0.1"])
 @pytest.mark.parametrize("address", ["10.0.0.1", "::ffff:10.0.0.1", "64:ff9b::a00:1"])
 async def test_listed_host_or_network_is_allowed(network, local_server, allow, entry, address):

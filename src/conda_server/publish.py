@@ -52,6 +52,7 @@ from conda_server.metrics import REINDEX_DURATION, REINDEX_RUNS, UPLOAD_BYTES, U
 from conda_server.mirror_listing import parse_conda_filename
 from conda_server.models import Channel
 from conda_server.package_about import PackageAbout, read_package_about
+from conda_server.package_values import check_package_values
 from conda_server.storage import WRITER_MEMORY, StagedObject, Storage
 
 log = get_logger(__name__)
@@ -129,6 +130,10 @@ class PackageExists(Exception):
 
 class ChannelGone(Exception):
     """The channel was deleted while work for it waited or ran."""
+
+
+class MirrorChannel(Exception):
+    """A mirror was asked for something only a channel with its own index can do."""
 
 
 @dataclass(frozen=True)
@@ -241,7 +246,7 @@ async def stage_one_package(
     try:
         spooled = 0
         sha = hashlib.sha256()
-        md5 = hashlib.md5()
+        md5 = hashlib.md5(usedforsecurity=False)
         with os.fdopen(fd, "wb") as tmp:
             while True:
                 chunk = await upload.read(UPLOAD_CHUNK)
@@ -267,6 +272,7 @@ async def stage_one_package(
         subdir = index.subdir
         if subdir not in VALID_SUBDIRS:
             raise ValueError(f"archive declares subdir={subdir!r}, not a known conda subdir")
+        check_package_values(package_name_str(index.name), index, filename)
 
         key = f"{channel.storage_prefix.strip('/')}/{subdir}/{filename}"
 
@@ -524,7 +530,13 @@ async def run_reindex(
     a failure: the run is counted as missing and raises :class:`ChannelGone`,
     before anything is written if the channel went while this waited for
     the lock.
+
+    A mirror is refused with :class:`MirrorChannel` before anything is read,
+    written or counted. Its index is the upstream's; one built here would
+    list only the archives that happen to be cached, and look fresh.
     """
+    if channel.mirror_url:
+        raise MirrorChannel("cannot reindex a mirror channel")
     name = channel.name
     with REINDEX_DURATION.labels(channel=name).time():
         try:

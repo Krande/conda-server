@@ -54,6 +54,14 @@ The e2e suite needs a browser once per machine: `pixi run -e dev e2e-install`.
 It only covers anonymous pages, since signing in requires a live identity
 provider.
 
+Tests that need Postgres are skipped unless `CONDA_SERVER_TEST_POSTGRES_URL` is
+set. To run them, start a throw-away server and then the tests:
+
+```bash
+docker run --rm -d -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=throwaway postgres:16-alpine
+CONDA_SERVER_TEST_POSTGRES_URL=postgresql+asyncpg://postgres:throwaway@127.0.0.1:5432/postgres pixi run -e dev test
+```
+
 ruff is the only formatter and linter; black and isort are deliberately not
 used, since they disagree with `ruff format`.
 
