@@ -132,13 +132,14 @@ _NUMERIC_LABEL = re.compile(r"\d+|0x[0-9a-f]*")
 
 
 class UpstreamSettings(BaseModel):
-    """Limits on the upstream URLs users supply (browse, preview, import).
+    """Limits on the upstream URLs users supply (browse, preview, import),
+    and on the other hosts a mirror redirects to.
 
     A plain model, not ``BaseSettings``: as a section of ``Settings`` that
     would also read the unprefixed ``ALLOWED_INTERNAL`` variable.
     """
 
-    # Host names and networks (CIDR, or a single address) those URLs may lead
+    # Host names and networks (CIDR, or a single address) those may lead
     # to although they aren't public. A name allows whatever it resolves to.
     allowed_internal: list[str] = Field(default_factory=list)
 

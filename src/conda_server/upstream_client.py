@@ -1,9 +1,11 @@
-"""HTTP client for upstream URLs that users supply.
+"""HTTP client for upstream addresses that no admin has set.
 
 Browsing, previewing and importing from an upstream fetch a URL chosen by a
 signed-in user, so this client only connects to public unicast addresses, plus
-the hosts and networks listed in ``upstream.allowed_internal``. A mirror's URL
-is set by an admin; its fetches use the client in ``conda_server.mirror``.
+the hosts and networks listed in ``upstream.allowed_internal``. For the
+host in a mirror's URL, which an admin entered, ``conda_server.mirror`` has a
+client without these checks. Once a redirect leaves that host, it takes a
+second instance of the client here, so users and mirrors share no connections.
 
 The check sits where the connection is made: the name is resolved, every
 address is checked, and the connection goes to a checked address rather than to
@@ -69,7 +71,7 @@ _Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 
 class UpstreamNotAllowed(ValueError):
-    """A user-supplied upstream leads to an address the server must not contact.
+    """A user's upstream, or a mirror's redirect, leads to an address the server must not contact.
 
     A ``ValueError`` like the import's other refusals, and deliberately not an
     ``httpx.HTTPError``: it isn't a failure of the upstream. The message never
@@ -227,17 +229,22 @@ class _UpstreamTransport(httpx.AsyncBaseTransport):
             await transport.aclose()
 
 
+def new_checked_client() -> httpx.AsyncClient:
+    """A client with connections of its own that makes the checks above. The caller closes it."""
+    return httpx.AsyncClient(
+        transport=_UpstreamTransport(),
+        follow_redirects=True,
+        timeout=httpx.Timeout(30.0, read=120.0),
+    )
+
+
 _client: httpx.AsyncClient | None = None
 
 
 def get_upstream_client() -> httpx.AsyncClient:
     global _client
     if _client is None:
-        _client = httpx.AsyncClient(
-            transport=_UpstreamTransport(),
-            follow_redirects=True,
-            timeout=httpx.Timeout(30.0, read=120.0),
-        )
+        _client = new_checked_client()
     return _client
 
 
