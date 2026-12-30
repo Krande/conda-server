@@ -12,6 +12,7 @@ Refusals are the answers the framework gives for the same request.
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,6 +36,10 @@ MAX_PART_HEADER_BYTES = 16 * 1024
 #: What a body may have on top of its files: boundaries, part headers and
 #: form fields. The files themselves are counted exactly.
 FRAMING_ALLOWANCE = 2 * 1024 * 1024
+
+#: The start of a ``filename*`` parameter. Inside a quoted value it may match
+#: too, but what is read there never becomes a parameter.
+_EXTENDED_FILENAME = re.compile(rb"(;[ \t]*)filename\*[ \t]*=", re.IGNORECASE)
 
 
 @dataclass
@@ -214,11 +219,9 @@ class UploadBody:
         if b"name" not in options:
             raise _malformed('The Content-Disposition header field "name" must be provided.')
         name = self._decode(options[b"name"])
-        filename = (
-            self._decode(options[b"filename"])
-            if b"filename" in options
-            else _extended_filename(disposition)
-        )
+        filename = _extended_filename(disposition)
+        if filename is None and b"filename" in options:
+            filename = self._decode(options[b"filename"])
         self._in_file = filename is not None
         if filename is not None:
             self._files += 1
@@ -261,14 +264,15 @@ class UploadBody:
 
 
 def _extended_filename(disposition: bytes | None) -> str | None:
-    """The file name of a part that has it only as ``filename*`` (RFC 5987).
+    """The value of a part's ``filename*`` (RFC 5987), ``None`` without a readable one.
 
-    The parser ignores such parameters, and without a file name the part would
-    be read as a text field. Under another name the parser returns the value.
+    It counts before a plain ``filename``, whatever their order. The parser
+    ignores such parameters, but returns the value under another name.
     """
-    if not disposition or b"filename*=" not in disposition:
+    renamed, count = _EXTENDED_FILENAME.subn(rb"\1filename-ext=", disposition or b"")
+    if not count:
         return None
-    _, options = parse_options_header(disposition.replace(b"filename*=", b"filename-ext="))
+    _, options = parse_options_header(renamed)
     charset, quote, rest = options.get(b"filename-ext", b"").decode("latin-1").partition("'")
     _, second_quote, value = rest.partition("'")
     if not (quote and second_quote):

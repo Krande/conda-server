@@ -75,6 +75,7 @@ async def test_upsert_promotes_admin_from_initial_admins(app, monkeypatch):
             {
                 "sub": "authentik|root",
                 "email": "Admin@Example.com",  # case-insensitive match
+                "email_verified": True,
                 "preferred_username": "root",
             },
         )

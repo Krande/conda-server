@@ -646,7 +646,12 @@ async def test_reader_keeps_data_that_resembles_a_boundary(chunk, size):
         ('filename="é.conda"', "é.conda"),
         ("filename=plain.conda", "plain.conda"),
         ("filename*=UTF-8''%C3%A9%20x.conda", "é x.conda"),
-        ("filename=plain.conda; filename*=UTF-8''other.conda", "plain.conda"),
+        ("filename=plain.conda; filename*=UTF-8''other.conda", "other.conda"),
+        ("filename*=UTF-8''other.conda; filename=plain.conda", "other.conda"),
+        ("FileName=plain.conda; FILENAME* = UTF-8'en'other.conda", "other.conda"),
+        ("filename=plain.conda; filename*=other.conda", "plain.conda"),
+        ("filename*=UTF-8'other.conda; filename=plain.conda", "plain.conda"),
+        ("filename=\"a; filename*=UTF-8''b.conda\"", "a; filename*=UTF-8''b.conda"),
         ('filename=""', ""),
     ],
 )
@@ -657,6 +662,24 @@ async def test_reader_decodes_file_names(parameter, expected):
     body = UploadBody(_request(head.encode() + b"x\r\n" + END, 5), max_total_bytes=10)
 
     assert [part.filename async for part in body] == [expected]
+
+
+@both_routes
+async def test_extended_file_name_is_the_one_stored(app, client, spool, objects, route):
+    await _seed()
+    blob = make_archive("1.0.0", payload_size=64)
+    disposition = (
+        f'form-data; name="{ROUTES[route][1]}"; '
+        f"filename=\"fallback.conda\"; filename*=UTF-8''{_name('1.0.0')}"
+    )
+    head = f"--{BOUNDARY}\r\nContent-Disposition: {disposition}\r\n\r\n"
+
+    resp = await _post(client, route, _Body(head.encode() + blob + b"\r\n" + END, spool))
+
+    assert resp.is_success, resp.text
+    assert await _row_filenames() == {_name("1.0.0")}
+    packages = [f for f in _files_under(objects) if ".conda" in f]
+    assert packages == [f"ch/linux-64/{_name('1.0.0')}"]
 
 
 async def test_prefix_route_takes_the_last_of_two_files(app, client, spool, objects):

@@ -28,7 +28,8 @@ app:
   # and the "install instructions" snippets in the UI.
   baseUrl: "http://localhost:8000"
 
-  # JSON-array of email addresses promoted to admin on first login.
+  # JSON-array of email addresses promoted to admin on login, once the
+  # issuer says they are verified (see oidc.trustUnverifiedEmail).
   initialAdmins: []
 
   # Session cookie behaviour. Keep https=true unless you really are
@@ -69,6 +70,9 @@ app:
   oidc:
     issuer: ""
     scopes: ["openid", "email", "profile"]
+    # Promote initialAdmins without the email_verified claim. Only for an
+    # issuer where people can't set their own address.
+    trustUnverifiedEmail: false
 
 # ---------------------------------------------------------------------
 # Database
