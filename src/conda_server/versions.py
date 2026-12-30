@@ -33,6 +33,7 @@ class _Artifact(Protocol):
     build: str
     build_number: int
     subdir: str
+    filename: str
 
 
 @functools.lru_cache(maxsize=8192)
@@ -79,16 +80,18 @@ def sort_versions[ArtifactT: _Artifact](versions: Iterable[ArtifactT]) -> list[A
     """Order artifacts newest-version-first.
 
     Full ordering: version descending, then build number descending
-    (a rebuild supersedes its predecessor), then subdir and build string
-    ascending so the row order is stable across requests instead of
-    following whatever the DB happened to return.
+    (a rebuild supersedes its predecessor), then subdir, build string and
+    file name ascending so the row order is stable across requests instead
+    of following whatever the DB happened to return. The file name decides
+    between the two formats of one build: ``.conda`` before ``.tar.bz2``,
+    the one clients prefer.
 
     Implemented as a chain of sorts from least to most significant —
     Python's sort is stable, so each pass preserves the previous one's
     ordering within ties. That keeps the mixed asc/desc directions
     readable without a reverse-comparison wrapper.
     """
-    ordered = sorted(versions, key=lambda v: (v.subdir, v.build))
+    ordered = sorted(versions, key=lambda v: (v.subdir, v.build, v.filename))
     ordered.sort(key=lambda v: v.build_number, reverse=True)
     ordered.sort(key=lambda v: version_key(v.version), reverse=True)
     return ordered

@@ -47,8 +47,9 @@ A modern, general-purpose conda server built on the [rattler](https://github.com
    temp file (one at a time), reading its size, sha256 and md5 as the bytes go
    past. The limits hold while it is written.
 2. `py-rattler` reads `info/index.json` from the spooled file; the declared
-   subdir decides where the artifact is stored. `info/about.json` is read from
-   the same file, while it is still local and therefore free.
+   subdir decides where the artifact is stored, and an archive whose name,
+   version or build disagrees with its file name is refused. `info/about.json`
+   is read from the same file, while it is still local and therefore free.
 3. Stream the archive into object storage, without making it visible at its key
    yet. No lock is held, however long the client or the transfer takes.
 4. Check access again, since the client decides how long the body takes. Then,

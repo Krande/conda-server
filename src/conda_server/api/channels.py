@@ -21,6 +21,8 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from conda_server import audit
@@ -69,7 +71,7 @@ from conda_server.metrics import (
     UPLOAD_BYTES,
     UPLOADS_TOTAL,
 )
-from conda_server.mirror_listing import parse_conda_filename
+from conda_server.mirror_listing import parse_conda_filename, strip_archive_suffix
 from conda_server.models import (
     Channel,
     ChannelMember,
@@ -81,7 +83,7 @@ from conda_server.models import (
     User,
 )
 from conda_server.package_about import read_package_about
-from conda_server.package_values import check_package_name, check_package_values
+from conda_server.package_values import check_package_values
 from conda_server.publish import (
     MAX_STAGED_MEMORY,
     UPLOAD_CHUNK,
@@ -92,6 +94,7 @@ from conda_server.publish import (
     StagedPackage,
     channel_is_gone,
     channel_write_lock,
+    check_archive_name,
     package_name_str,
     publish_staged,
     remove_records,
@@ -966,7 +969,13 @@ async def import_preview(
                     seen.add(key)
                     records.append(r)
 
-    direct_set = {(p.subdir, p.filename) for p in payload.packages}
+    # A build that upstream has in both formats is solved as its .conda only,
+    # so picks are recognised by build and listed under the names picked.
+    picked: dict[tuple[str, str], list[str]] = {}
+    for p in payload.packages:
+        names = picked.setdefault((p.subdir, strip_archive_suffix(p.filename) or p.filename), [])
+        if p.filename not in names:
+            names.append(p.filename)
     existing_result = await session.execute(
         select(PackageVersion.subdir, PackageVersion.filename)
         .join(Package, Package.id == PackageVersion.package_id)
@@ -990,8 +999,14 @@ async def import_preview(
             depends=list(r.depends or []),
         )
         key = (r.subdir, r.file_name)
-        if key in direct_set:
-            direct.append(item)
+        if chosen := picked.get((r.subdir, strip_archive_suffix(r.file_name) or r.file_name)):
+            direct += [
+                item
+                if filename == r.file_name
+                # The record describes the other file, so the size is not known.
+                else item.model_copy(update={"filename": filename, "size": None})
+                for filename in chosen
+            ]
         elif key in existing:
             transitive_existing.append(item)
         else:
@@ -1098,22 +1113,6 @@ async def import_packages(
     session.add(job)
     await session.commit()
     await session.refresh(job)
-
-    # Pre-create Package rows for every distinct name in the payload.
-    # The parallel runner inserts PackageVersion rows but never touches
-    # the Package table — keeps us off the (channel_id, name) unique
-    # constraint when two parallel workers would otherwise race.
-    distinct_names: set[str] = set()
-    for item in payload.packages:
-        parsed = parse_conda_filename(item.filename)
-        # A name no row can hold fails its own item in the job, not the request.
-        with contextlib.suppress(ValueError):
-            if parsed is not None:
-                check_package_name(parsed[0])
-                distinct_names.add(parsed[0])
-    for pkg_name in distinct_names:
-        await _get_or_create_package_row(session, channel.id, pkg_name)
-    await session.commit()
 
     items = [(it.subdir, it.filename) for it in payload.packages]
     task = asyncio.create_task(
@@ -1428,22 +1427,7 @@ async def _import_one_package(
         archive_subdir = index.subdir
         if archive_subdir != subdir:
             raise ValueError(f"archive declares subdir={archive_subdir!r}, expected {subdir!r}")
-        parsed = parse_conda_filename(filename)
-        assert parsed is not None  # validated above
-        fn_name, fn_version, fn_build = parsed
-        archive_name = package_name_str(index.name)
-        if archive_name.lower() != fn_name.lower():
-            raise ValueError(f"archive name={archive_name!r} disagrees with filename {fn_name!r}")
-        if str(index.version) != fn_version:
-            raise ValueError(
-                f"archive version={str(index.version)!r} disagrees with filename {fn_version!r}"
-            )
-        # A BuildString never equals a str, whatever its text.
-        archive_build = str(index.build)
-        if archive_build != fn_build:
-            raise ValueError(
-                f"archive build={archive_build!r} disagrees with filename {fn_build!r}"
-            )
+        archive_name, fn_version, fn_build = check_archive_name(index, filename)
         check_package_values(archive_name, index, filename)
 
         size = os.path.getsize(tmp_path)
@@ -1469,7 +1453,7 @@ async def _import_one_package(
         # reindex will find these rows existing and update other fields
         # (sha/size from rattler-built repodata) without touching
         # imported_from — it's not in `_apply_version`'s field list.
-        pkg = await _get_or_create_package_row(session, channel.id, fn_name)
+        pkg = await _get_or_create_package_row(session, channel.id, archive_name)
         await session.flush()
         ts = int(index.timestamp.timestamp() * 1000) if getattr(index, "timestamp", None) else None
         version_row = PackageVersion(
@@ -1485,7 +1469,7 @@ async def _import_one_package(
             package_timestamp=(
                 datetime.fromtimestamp(ts / 1000, tz=_dt.UTC) if ts is not None else None
             ),
-            info={"name": fn_name, "version": fn_version, "build": fn_build},
+            info={"name": archive_name, "version": fn_version, "build": fn_build},
             imported_from=upstream_object_url,
         )
         # The archive is already spooled locally for the index.json read,
@@ -1505,7 +1489,7 @@ async def _import_one_package(
             {
                 "status": "stored",
                 "size": written,
-                "name": fn_name,
+                "name": archive_name,
                 "version": fn_version,
                 "build": fn_build,
                 "imported_from": upstream_object_url,
@@ -1517,18 +1501,20 @@ async def _import_one_package(
             os.unlink(tmp_path)
 
 
-async def _get_or_create_package_row(session, channel_id: int, name: str) -> Package:
+async def _get_or_create_package_row(session: AsyncSession, channel_id: int, name: str) -> Package:
     """Mirror of indexer._get_or_create_package, scoped here to avoid an
-    import cycle. Idempotent."""
-    result = await session.execute(
-        select(Package).where(Package.channel_id == channel_id, Package.name == name)
+    import cycle. Idempotent even under concurrent inserts."""
+    stmt = select(Package).where(Package.channel_id == channel_id, Package.name == name)
+    pkg = (await session.execute(stmt)).scalar_one_or_none()
+    if pkg is not None:
+        return pkg
+    insert_fn = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+    await session.execute(
+        insert_fn(Package)
+        .values(channel_id=channel_id, name=name)
+        .on_conflict_do_nothing(index_elements=["channel_id", "name"])
     )
-    pkg = result.scalar_one_or_none()
-    if pkg is None:
-        pkg = Package(channel_id=channel_id, name=name)
-        session.add(pkg)
-        await session.flush()
-    return pkg
+    return (await session.execute(stmt)).scalar_one()
 
 
 @router.delete(
@@ -1573,8 +1559,8 @@ async def delete_package(
             PackageVersion.filename == filename,
         )
     )
-    version = result.scalar_one_or_none()
-    if version is None:
+    versions = list(result.scalars())
+    if not versions:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="package version not found"
         )
@@ -1596,17 +1582,19 @@ async def delete_package(
         with contextlib.suppress(FileNotFoundError):
             await storage.delete(key)
 
-        package_id = version.package_id
-        await session.delete(version)
+        package_ids = {v.package_id for v in versions}
+        for version in versions:
+            await session.delete(version)
         await session.flush()
 
-        remaining = await session.execute(
-            select(PackageVersion).where(PackageVersion.package_id == package_id).limit(1)
-        )
-        if remaining.scalar_one_or_none() is None:
-            pkg = await session.get(Package, package_id)
-            if pkg is not None:
-                await session.delete(pkg)
+        for package_id in package_ids:
+            remaining = await session.execute(
+                select(PackageVersion.id).where(PackageVersion.package_id == package_id).limit(1)
+            )
+            if remaining.scalar_one_or_none() is None:
+                pkg = await session.get(Package, package_id)
+                if pkg is not None:
+                    await session.delete(pkg)
 
         await audit.record(
             session,

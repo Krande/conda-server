@@ -49,7 +49,7 @@ from conda_server.indexer import (
 )
 from conda_server.logging import get_logger
 from conda_server.metrics import REINDEX_DURATION, REINDEX_RUNS, UPLOAD_BYTES, UPLOADS_TOTAL
-from conda_server.mirror_listing import parse_conda_filename
+from conda_server.mirror_listing import parse_conda_filename, strip_archive_suffix
 from conda_server.models import Channel
 from conda_server.package_about import PackageAbout, read_package_about
 from conda_server.package_values import check_package_values
@@ -272,10 +272,11 @@ async def stage_one_package(
         except Exception as exc:
             raise ValueError(f"cannot parse archive: {exc}") from exc
 
+        name, version, build = check_archive_name(index, filename)
         subdir = index.subdir
         if subdir not in VALID_SUBDIRS:
             raise ValueError(f"archive declares subdir={subdir!r}, not a known conda subdir")
-        check_package_values(package_name_str(index.name), index, filename)
+        check_package_values(name, index, filename)
 
         key = f"{channel.storage_prefix.strip('/')}/{subdir}/{filename}"
 
@@ -326,9 +327,9 @@ async def stage_one_package(
                 key=key,
                 staged=staged,
                 replace=replace,
-                name=package_name_str(index.name),
-                version=str(index.version),
-                build=str(index.build),
+                name=name,
+                version=version,
+                build=build,
             )
         except BaseException:
             await staged.abort()
@@ -481,6 +482,36 @@ async def publish_uploads(
         row = await upsert_version(session, channel, item.subdir, item.filename, item.record)
         apply_about(row, item.about)
     channel.repodata_updated_at = _dt.datetime.now(_dt.UTC)
+
+
+def check_archive_name(index: Any, filename: str) -> tuple[str, str, str]:
+    """The archive's own name, version and build, if ``filename`` says the same.
+
+    Raises ``ValueError`` if not. Storage, the index and the rows know a
+    file by its name, and clients read name, version and build out of it.
+
+    The parts are joined and compared as a whole, because splitting a file
+    name is a guess when the version or the build has a dash in it. The
+    split only serves to say which part is wrong. The case of the package
+    name may differ, as conda compares names in lower case.
+    """
+    name, version = package_name_str(index.name), str(index.version)
+    # A BuildString never equals a str, whatever its text.
+    build = str(index.build)
+    stem = strip_archive_suffix(filename)
+    tail = f"-{version}-{build}"
+    if stem is not None and stem.endswith(tail) and stem.removesuffix(tail).lower() == name.lower():
+        return name, version, build
+
+    parsed = parse_conda_filename(filename)
+    if parsed is None:
+        raise ValueError("filename must be <name>-<version>-<build>.<conda|tar.bz2>")
+    fn_name, fn_version, fn_build = parsed
+    if name.lower() != fn_name.lower():
+        raise ValueError(f"archive name={name!r} disagrees with filename {fn_name!r}")
+    if version != fn_version:
+        raise ValueError(f"archive version={version!r} disagrees with filename {fn_version!r}")
+    raise ValueError(f"archive build={build!r} disagrees with filename {fn_build!r}")
 
 
 def package_name_str(name: Any) -> str:

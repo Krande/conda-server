@@ -20,6 +20,7 @@ class _Artifact:
     build: str = "h0"
     build_number: int = 0
     subdir: str = "linux-64"
+    filename: str = ""
 
 
 def _versions(*specs: str) -> list[_Artifact]:
@@ -109,3 +110,11 @@ def test_version_ranks_treat_equivalent_spellings_as_one_rank():
 @pytest.mark.parametrize("raw", ["", "   ", "..", "1.0-broken-*"])
 def test_pathological_strings_do_not_raise(raw):
     assert compare_versions(raw, "1.0") in (-1, 0, 1)
+
+
+def test_the_formats_of_a_build_have_a_fixed_order():
+    names = ["pkg-a-1.0-h0.tar.bz2", "pkg-a-1.0-h0.conda"]
+    for given in (names, names[::-1]):
+        ordered = sort_versions(_Artifact(version="1.0", filename=name) for name in given)
+        assert [a.filename for a in ordered] == names[::-1]
+        assert version_ranks(ordered) == [0, 0]

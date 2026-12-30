@@ -274,13 +274,14 @@ async def _package_listed_or_404(
     # so the DB lookup is skipped and the file is fetched if missing.
     if not channel.mirror_url:
         result = await session.execute(
-            select(PackageVersion)
+            select(PackageVersion.id)
             .join(Package, Package.id == PackageVersion.package_id)
             .where(
                 Package.channel_id == channel.id,
                 PackageVersion.subdir == subdir,
                 PackageVersion.filename == filename,
             )
+            .limit(1)
         )
         if result.scalar_one_or_none() is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="package not found")
