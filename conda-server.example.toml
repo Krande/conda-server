@@ -30,8 +30,10 @@ session_https_only = true
 initial_admins = []
 
 [auth.oidc]
-# Any OIDC-compliant issuer. Discovery URL is {issuer}/.well-known/openid-configuration.
-# Authentik example (trailing slash matters):
+# Any OIDC-compliant issuer, exactly as the provider declares it in its discovery
+# document, {issuer}/.well-known/openid-configuration; only a trailing slash makes
+# no difference.
+# Authentik example:
 #   issuer = "https://authentik.example.com/application/o/conda-server/"
 # Keycloak example:
 #   issuer = "https://keycloak.example.com/realms/<realm>"

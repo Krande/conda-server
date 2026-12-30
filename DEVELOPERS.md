@@ -149,7 +149,7 @@ Any OIDC-compliant provider works (Authentik, Keycloak, Authelia, Azure AD, Goog
    scopes = ["openid", "email", "profile"]
    ```
 
-   The trailing slash on the Authentik `issuer` matters — it's part of the URL Authentik publishes in its discovery document.
+   `issuer` is the issuer exactly as the provider declares it in its discovery document, `<issuer>/.well-known/openid-configuration`; only a trailing slash makes no difference.
 
 ### Behind a reverse proxy
 

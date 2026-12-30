@@ -12,9 +12,11 @@ Refusals are the answers the framework gives for the same request.
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -34,6 +36,10 @@ MAX_PART_HEADER_BYTES = 16 * 1024
 #: What a body may have on top of its files: boundaries, part headers and
 #: form fields. The files themselves are counted exactly.
 FRAMING_ALLOWANCE = 2 * 1024 * 1024
+
+#: The start of a ``filename*`` parameter. Inside a quoted value it may match
+#: too, but what is read there never becomes a parameter.
+_EXTENDED_FILENAME = re.compile(rb"(;[ \t]*)filename\*[ \t]*=", re.IGNORECASE)
 
 
 @dataclass
@@ -134,6 +140,9 @@ class UploadBody:
                 "on_part_end": self._on_part_end,
                 "on_end": self._on_end,
             },
+            # The parser's own limit is lower than MAX_PART_HEADER_BYTES and
+            # would refuse first; _count_header applies ours.
+            max_header_size=self._max_body_bytes,
         )
 
     def __aiter__(self) -> UploadBody:
@@ -210,12 +219,14 @@ class UploadBody:
         if b"name" not in options:
             raise _malformed('The Content-Disposition header field "name" must be provided.')
         name = self._decode(options[b"name"])
-        self._in_file = b"filename" in options
-        if self._in_file:
+        filename = _extended_filename(disposition)
+        if filename is None and b"filename" in options:
+            filename = self._decode(options[b"filename"])
+        self._in_file = filename is not None
+        if filename is not None:
             self._files += 1
             if self._files > MAX_FILES:
                 raise _malformed(f"Too many files. Maximum number of files is {MAX_FILES}.")
-            filename = self._decode(options[b"filename"])
             headers = Headers(raw=self._head.headers)
             self._events.append(FilePart(name, filename, headers, self))
         else:
@@ -250,6 +261,26 @@ class UploadBody:
             return raw.decode(self._charset)
         except (UnicodeDecodeError, LookupError):
             return raw.decode("latin-1")
+
+
+def _extended_filename(disposition: bytes | None) -> str | None:
+    """The value of a part's ``filename*`` (RFC 5987), ``None`` without a readable one.
+
+    It counts before a plain ``filename``, whatever their order. The parser
+    ignores such parameters, but returns the value under another name.
+    """
+    renamed, count = _EXTENDED_FILENAME.subn(rb"\1filename-ext=", disposition or b"")
+    if not count:
+        return None
+    _, options = parse_options_header(renamed)
+    charset, quote, rest = options.get(b"filename-ext", b"").decode("latin-1").partition("'")
+    _, second_quote, value = rest.partition("'")
+    if not (quote and second_quote):
+        return None
+    try:
+        return unquote(value, encoding=charset or "utf-8", errors="replace")
+    except LookupError:
+        return unquote(value, encoding="latin-1")
 
 
 def _malformed(detail: str = "There was an error parsing the body") -> HTTPException:
