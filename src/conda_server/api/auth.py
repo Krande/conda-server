@@ -10,6 +10,7 @@ in sync on every login so Authentik property changes propagate.
 
 from __future__ import annotations
 
+import logging
 import unicodedata
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
@@ -24,6 +25,8 @@ from conda_server.auth import current_user, generate_token, hash_token, token_di
 from conda_server.config import get_settings
 from conda_server.db import SessionDep
 from conda_server.models import ApiKey, User
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -219,12 +222,20 @@ async def revoke_token(
     await session.commit()
 
 
+def _email_is_verified(userinfo: dict[str, Any]) -> bool:
+    """Whether the issuer vouches for the address. Some send the claim as text."""
+    return userinfo.get("email_verified") in (True, "true")
+
+
 async def upsert_user_from_userinfo(session, userinfo: dict[str, Any]) -> User:
     """Create or refresh a User row from an OIDC userinfo claim set.
 
     Admin bootstrap: on first login, if the user's email is in
     ``auth.initial_admins``, they are promoted to the ``admin`` role. The list
-    is matched case-insensitively against email addresses.
+    is matched case-insensitively against email addresses, and only counts for
+    an address the issuer says is verified: with an issuer that lets people
+    enter their own, anyone could claim a listed one. An issuer that never
+    says so can be trusted with ``auth.oidc.trust_unverified_email``.
     """
     sub = userinfo.get("sub")
     if not sub:
@@ -244,8 +255,17 @@ async def upsert_user_from_userinfo(session, userinfo: dict[str, Any]) -> User:
     result = await session.execute(select(User).where(User.subject == sub))
     user = result.scalar_one_or_none()
 
-    initial_admins = {a.lower() for a in get_settings().auth.initial_admins}
-    should_be_admin = bool(email and email.lower() in initial_admins)
+    auth = get_settings().auth
+    is_listed = bool(email and email.lower() in {a.lower() for a in auth.initial_admins})
+    should_be_admin = is_listed and (
+        _email_is_verified(userinfo) or auth.oidc.trust_unverified_email
+    )
+    if is_listed and not should_be_admin and (user is None or user.role != "admin"):
+        logger.warning(
+            "user %r has an email listed in auth.initial_admins, but the issuer doesn't say it is "
+            "verified, so they are not made admin (see auth.oidc.trust_unverified_email)",
+            sub,
+        )
 
     if user is None:
         role = "admin" if should_be_admin else "user"

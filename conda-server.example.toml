@@ -25,7 +25,9 @@ session_secret = "change-me-in-production"
 # Set to false only for local development over plain http. The server then
 # starts with a weak secret too, and logs a warning.
 session_https_only = true
-initial_admins = []       # list of emails granted admin on first login (case-insensitive)
+# Emails granted admin on login (case-insensitive), once the issuer says they are
+# verified (the email_verified claim). See auth.oidc.trust_unverified_email.
+initial_admins = []
 
 [auth.oidc]
 # Any OIDC-compliant issuer. Discovery URL is {issuer}/.well-known/openid-configuration.
@@ -37,6 +39,9 @@ initial_admins = []       # list of emails granted admin on first login (case-in
 # client_id = ""
 # client_secret = ""
 # scopes = ["openid", "email", "profile"]
+# Grant initial_admins without the email_verified claim. Only for an issuer
+# where people can't set their own address.
+# trust_unverified_email = false
 
 [upload]
 # Per-file and per-request caps for admin package uploads.

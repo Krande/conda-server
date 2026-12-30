@@ -190,6 +190,8 @@ spec:
             {{- with .Values.app.oidc.issuer }}
             - name: CONDA_SERVER_AUTH__OIDC__ISSUER
               value: {{ . | quote }}
+            - name: CONDA_SERVER_AUTH__OIDC__TRUST_UNVERIFIED_EMAIL
+              value: {{ $.Values.app.oidc.trustUnverifiedEmail | quote }}
             - name: CONDA_SERVER_AUTH__OIDC__CLIENT_ID
               valueFrom:
                 secretKeyRef:

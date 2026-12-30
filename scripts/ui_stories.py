@@ -364,7 +364,13 @@ async def create_users() -> None:
         async with get_sessionmaker()() as session:
             for u in (ADMIN, *MEMBERS):
                 await upsert_user_from_userinfo(
-                    session, {"sub": u["sub"], "email": u["email"], "preferred_username": u["name"]}
+                    session,
+                    {
+                        "sub": u["sub"],
+                        "email": u["email"],
+                        "email_verified": True,
+                        "preferred_username": u["name"],
+                    },
                 )
             await session.commit()
     finally:
