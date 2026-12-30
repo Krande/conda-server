@@ -36,13 +36,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout base ref (full history for the version calc)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.ref }}   # base branch — never the PR head
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Review the PR (checks + sticky comment); fails if a check fails
-        uses: Krande/deputy@v0.13.0
+        # On its release tag, not a commit: deputy has the same owner as this repository.
+        uses: Krande/deputy@v0.13.0 # zizmor: ignore[unpinned-uses]
         with:
           command: pr-review
           github-token: ${{ secrets.GITHUB_TOKEN }}

@@ -7,6 +7,7 @@ includes this router in its own, which adds the ``/channels`` prefix.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as _dt
 import pathlib
 import tempfile
@@ -24,6 +25,7 @@ from conda_server.import_job import _get_or_create_package_row, _run_import_job
 from conda_server.logging import get_logger
 from conda_server.mirror_listing import parse_conda_filename
 from conda_server.models import Channel, ImportJob, Package, PackageVersion, User
+from conda_server.package_values import check_package_name
 from conda_server.publish import VALID_SUBDIRS, package_name_str
 from conda_server.upstream_repodata import UpstreamRepodata
 
@@ -33,7 +35,8 @@ log = get_logger(__name__)
 
 class ImportItem(BaseModel):
     subdir: str = Field(..., max_length=32)
-    filename: str = Field(..., max_length=512)
+    # Postgres can't store a NUL character, not even in the job's progress.
+    filename: str = Field(..., max_length=512, pattern=r"^[^\x00]*$")
 
 
 class ImportRequest(BaseModel):
@@ -124,7 +127,7 @@ def _virtual_packages_for(subdirs: set[str]) -> list[rattler.GenericVirtualPacka
                 rattler.GenericVirtualPackage(
                     rattler.PackageName(name),
                     rattler.Version(version),
-                    build,
+                    rattler.BuildString(build),
                 )
             )
     return out
@@ -282,7 +285,7 @@ async def import_preview(
         item = PreviewItem(
             name=package_name_str(r.name),
             version=str(r.version),
-            build=r.build,
+            build=str(r.build),
             subdir=r.subdir,
             filename=r.file_name,
             size=r.size,
@@ -397,8 +400,11 @@ async def import_packages(
     distinct_names: set[str] = set()
     for item in payload.packages:
         parsed = parse_conda_filename(item.filename)
-        if parsed is not None:
-            distinct_names.add(parsed[0])
+        # A name no row can hold fails its own item in the job, not the request.
+        with contextlib.suppress(ValueError):
+            if parsed is not None:
+                check_package_name(parsed[0])
+                distinct_names.add(parsed[0])
     for pkg_name in distinct_names:
         await _get_or_create_package_row(session, channel.id, pkg_name)
     await session.commit()

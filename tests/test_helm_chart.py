@@ -97,6 +97,58 @@ def test_migrations_can_be_turned_off(sets):
     assert _hooks_before_install(docs) == []
 
 
+def _database(docs: dict) -> dict:
+    return docs["StatefulSet", "rel-conda-server-db"]["spec"]
+
+
+@needs_helm
+def test_database_container_is_locked_down():
+    [container] = _database(render(*INLINE_SECRET, *BUNDLED_DB))["template"]["spec"]["containers"]
+    assert container["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "readOnlyRootFilesystem": True,
+        # What the image's entrypoint needs to hand its directories to the
+        # postgres user and to become that user.
+        "capabilities": {
+            "drop": ["ALL"],
+            "add": ["CHOWN", "DAC_READ_SEARCH", "FOWNER", "SETGID", "SETUID"],
+        },
+    }
+
+
+@needs_helm
+def test_database_can_write_where_the_image_does():
+    spec = _database(render(*INLINE_SECRET, *BUNDLED_DB))
+    pod = spec["template"]["spec"]
+    mounts = {m["mountPath"]: m for m in pod["containers"][0]["volumeMounts"]}
+    assert set(mounts) == {"/var/lib/postgresql/data", "/var/run/postgresql", "/tmp"}
+    assert not any(m.get("readOnly") for m in mounts.values())
+    volumes = {v["name"]: v for v in pod["volumes"]}
+    for path in ("/var/run/postgresql", "/tmp"):
+        assert volumes[mounts[path]["name"]]["emptyDir"] == {}
+
+
+@needs_helm
+def test_database_keeps_its_data_volume():
+    # An installed StatefulSet refuses any change to volumeClaimTemplates, and
+    # a pod volume named like the claim would hide the data.
+    spec = _database(render(*INLINE_SECRET, *BUNDLED_DB))
+    pod = spec["template"]["spec"]
+    [container] = pod["containers"]
+    assert {"name": "data", "mountPath": "/var/lib/postgresql/data"} in container["volumeMounts"]
+    assert env(container)["PGDATA"]["value"] == "/var/lib/postgresql/data/pgdata"
+    assert "data" not in [v["name"] for v in pod["volumes"]]
+    assert spec["volumeClaimTemplates"] == [
+        {
+            "metadata": {"name": "data"},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "5Gi"}},
+            },
+        }
+    ]
+
+
 LOCAL = (*INLINE_SECRET, *EXTERNAL_DB)
 
 
@@ -186,6 +238,25 @@ def test_storage_credentials_reach_the_backends_that_read_them(backend, url, exp
     assert set(keys) == expected
     # Optional, so that a cloud identity works without them.
     assert all(v["valueFrom"]["secretKeyRef"]["optional"] for v in keys.values())
+
+
+@needs_helm
+@pytest.mark.parametrize("persistence", ["true", "false"])
+@pytest.mark.parametrize(
+    ("sets", "expected"),
+    [
+        ((), {"sizeLimit": "10Gi"}),
+        (("tmpVolume.sizeLimit=25Gi",), {"sizeLimit": "25Gi"}),
+        (("tmpVolume.sizeLimit=",), {}),
+        # What --reuse-values leaves behind from before the key existed.
+        (("tmpVolume=null",), {}),
+    ],
+)
+def test_temporary_volume_limit(sets, expected, persistence):
+    docs = render(*LOCAL, f"storage.persistence.enabled={persistence}", *sets)
+    volumes = {v["name"]: v for v in pod_spec(docs)["volumes"]}
+    assert volumes["tmp"]["emptyDir"] == expected
+    assert "packages" in volumes
 
 
 def _dump(docs: dict) -> tuple[str, dict[str, dict]]:

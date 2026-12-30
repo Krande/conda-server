@@ -25,11 +25,15 @@ session_secret = "change-me-in-production"
 # Set to false only for local development over plain http. The server then
 # starts with a weak secret too, and logs a warning.
 session_https_only = true
-initial_admins = []       # list of emails granted admin on first login (case-insensitive)
+# Emails granted admin on login (case-insensitive), once the issuer says they are
+# verified (the email_verified claim). See auth.oidc.trust_unverified_email.
+initial_admins = []
 
 [auth.oidc]
-# Any OIDC-compliant issuer. Discovery URL is {issuer}/.well-known/openid-configuration.
-# Authentik example (trailing slash matters):
+# Any OIDC-compliant issuer, exactly as the provider declares it in its discovery
+# document, {issuer}/.well-known/openid-configuration; only a trailing slash makes
+# no difference.
+# Authentik example:
 #   issuer = "https://authentik.example.com/application/o/conda-server/"
 # Keycloak example:
 #   issuer = "https://keycloak.example.com/realms/<realm>"
@@ -37,6 +41,9 @@ initial_admins = []       # list of emails granted admin on first login (case-in
 # client_id = ""
 # client_secret = ""
 # scopes = ["openid", "email", "profile"]
+# Grant initial_admins without the email_verified claim. Only for an issuer
+# where people can't set their own address.
+# trust_unverified_email = false
 
 [upload]
 # Per-file and per-request caps for admin package uploads.
@@ -62,6 +69,11 @@ about_backfill_per_sweep = 0
 # outgoing proxy, public hosts have to be listed by name too; see
 # docs/deploying.md. Mirror channels are not affected.
 allowed_internal = []     # e.g. ["conda.internal.example", "10.20.0.0/16"]
+
+[mirror]
+# Cap on one file a mirror channel fetches from its upstream (repodata or
+# package), as stored. A larger one is refused with 502.
+max_file_bytes = 5368709120    # 5 GiB
 
 [logging]
 level = "INFO"

@@ -25,6 +25,7 @@ from conda_server.metrics import UPLOAD_BYTES, UPLOADS_TOTAL
 from conda_server.mirror_listing import parse_conda_filename
 from conda_server.models import Channel, ImportJob, Package, PackageVersion, User
 from conda_server.package_about import read_package_about
+from conda_server.package_values import check_package_values
 from conda_server.publish import (
     UPLOAD_CHUNK,
     VALID_SUBDIRS,
@@ -296,8 +297,13 @@ async def _import_one_package(
             raise ValueError(
                 f"archive version={str(index.version)!r} disagrees with filename {fn_version!r}"
             )
-        if index.build != fn_build:
-            raise ValueError(f"archive build={index.build!r} disagrees with filename {fn_build!r}")
+        # A BuildString never equals a str, whatever its text.
+        archive_build = str(index.build)
+        if archive_build != fn_build:
+            raise ValueError(
+                f"archive build={archive_build!r} disagrees with filename {fn_build!r}"
+            )
+        check_package_values(archive_name, index, filename)
 
         size = os.path.getsize(tmp_path)
 

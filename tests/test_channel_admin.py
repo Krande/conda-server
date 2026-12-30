@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import pytest
+import rattler
 from sqlalchemy import select
 
 from conda_server.db import get_sessionmaker
@@ -192,7 +193,7 @@ def _stub_index(
     stub.subdir = subdir
     stub.name = name
     stub.version = version
-    stub.build = build
+    stub.build = rattler.BuildString(build)
     stub.build_number = 0
     stub.depends = []
     stub.constrains = []

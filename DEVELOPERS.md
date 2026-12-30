@@ -54,6 +54,14 @@ The e2e suite needs a browser once per machine: `pixi run -e dev e2e-install`.
 It only covers anonymous pages, since signing in requires a live identity
 provider.
 
+Tests that need Postgres are skipped unless `CONDA_SERVER_TEST_POSTGRES_URL` is
+set. To run them, start a throw-away server and then the tests:
+
+```bash
+docker run --rm -d -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=throwaway postgres:16-alpine
+CONDA_SERVER_TEST_POSTGRES_URL=postgresql+asyncpg://postgres:throwaway@127.0.0.1:5432/postgres pixi run -e dev test
+```
+
 ruff is the only formatter and linter; black and isort are deliberately not
 used, since they disagree with `ruff format`.
 
@@ -119,7 +127,7 @@ Any OIDC-compliant provider works (Authentik, Keycloak, Authelia, Azure AD, Goog
 
 **Login flow:** `GET /api/auth/login` → redirect to IdP → `GET /api/auth/callback` → session cookie set → redirect to `/` (or `?redirect=/admin`). `GET /api/auth/me` returns the current user. `POST /api/auth/logout` clears the session.
 
-**Admin bootstrap:** on first login, emails listed in `auth.initial_admins` are promoted to the `admin` role. Case-insensitive.
+**Admin bootstrap:** on login, emails listed in `auth.initial_admins` are promoted to the `admin` role. Case-insensitive. The issuer must say the email is verified (`email_verified` is true), as anyone could otherwise claim a listed address with an issuer that lets people enter their own. Some issuers never send that claim, and Authentik's default `email` mapping sends `false`: change the mapping there, or set `auth.oidc.trust_unverified_email = true` if only administrators can set addresses. Nobody who already is an admin is demoted.
 
 ### Authentik
 
@@ -141,7 +149,7 @@ Any OIDC-compliant provider works (Authentik, Keycloak, Authelia, Azure AD, Goog
    scopes = ["openid", "email", "profile"]
    ```
 
-   The trailing slash on the Authentik `issuer` matters — it's part of the URL Authentik publishes in its discovery document.
+   `issuer` is the issuer exactly as the provider declares it in its discovery document, `<issuer>/.well-known/openid-configuration`; only a trailing slash makes no difference.
 
 ### Behind a reverse proxy
 

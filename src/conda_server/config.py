@@ -52,6 +52,10 @@ class OIDCSettings(Section):
     client_id: str | None = None
     client_secret: str | None = None
     scopes: list[str] = Field(default_factory=lambda: ["openid", "email", "profile"])
+    # Only for an issuer that never sends ``email_verified`` and doesn't let
+    # people set their own address: anyone it gives an address listed in
+    # ``auth.initial_admins`` becomes an admin.
+    trust_unverified_email: bool = False
 
 
 class AuthSettings(Section):
@@ -78,7 +82,8 @@ class UploadSettings(Section):
 
     # Per-file cap. Rejected with a per-file "error" in the response.
     max_file_bytes: int = 1 * 1024 * 1024 * 1024  # 1 GiB
-    # Whole-request cap. Rejected with 413 before the first file spools.
+    # Whole-request cap. Rejected with 413: before the body is read if its
+    # Content-Length says so, else as soon as the files exceed it.
     max_total_bytes: int = 4 * 1024 * 1024 * 1024  # 4 GiB
 
 
@@ -111,6 +116,15 @@ class CleanupSettings(Section):
     # A useful value is small: at the default hourly cadence, 25 clears
     # 600 versions a day per channel without a visible bandwidth spike.
     about_backfill_per_sweep: int = 0
+
+
+class MirrorSettings(Section):
+    """Limits on what mirror channels fetch from their upstream."""
+
+    # Cap on one fetched file, repodata and packages alike, in bytes as
+    # stored. The largest packages of the big public channels are just under
+    # 3 GiB, and the largest repodata.json is about 0.5 GB (December 2026).
+    max_file_bytes: int = Field(default=5 * 1024 * 1024 * 1024, gt=0)  # 5 GiB
 
 
 _HOST_NAME = re.compile(r"(?!-)[a-z0-9_-]+(\.[a-z0-9_-]+)*")
@@ -184,6 +198,7 @@ class Settings(BaseSettings):
     upload: UploadSettings = Field(default_factory=UploadSettings)
     cleanup: CleanupSettings = Field(default_factory=CleanupSettings)
     upstream: UpstreamSettings = Field(default_factory=UpstreamSettings)
+    mirror: MirrorSettings = Field(default_factory=MirrorSettings)
 
     @classmethod
     def settings_customise_sources(

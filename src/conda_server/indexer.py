@@ -392,7 +392,7 @@ async def _entry_from_archive(
     fd, tmp_path = tempfile.mkstemp(suffix=suffix)
     try:
         sha = hashlib.sha256()
-        md5 = hashlib.md5()
+        md5 = hashlib.md5(usedforsecurity=False)
         written = 0
         try:
             with os.fdopen(fd, "wb") as tmp:
@@ -439,7 +439,7 @@ def repodata_entry(
     entry: dict[str, Any] = {
         "name": _index_name(index),
         "version": str(index.version),
-        "build": index.build,
+        "build": str(index.build),
         "build_number": int(index.build_number or 0),
         "subdir": index.subdir,
         "size": size,

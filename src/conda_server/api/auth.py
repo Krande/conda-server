@@ -11,9 +11,12 @@ in sync on every login so Authentik property changes propagate.
 from __future__ import annotations
 
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
+from authlib.integrations.base_client import MismatchingIssuerError
 from authlib.integrations.starlette_client import OAuth, OAuthError
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
@@ -23,7 +26,10 @@ from sqlalchemy import select
 from conda_server.auth import current_user, generate_token, hash_token, token_display_prefix
 from conda_server.config import get_settings
 from conda_server.db import SessionDep
+from conda_server.logging import get_logger
 from conda_server.models import ApiKey, User
+
+log = get_logger(__name__)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -63,6 +69,29 @@ def reset_oauth() -> None:
     _oauth = None
 
 
+@contextmanager
+def _provider_metadata() -> Iterator[None]:
+    """Answer 503 when the provider declares another issuer than the configured one.
+
+    The client fetches the discovery document with the first request that needs
+    it: a login, or a callback if the process restarted in between.
+    """
+    try:
+        yield
+    except MismatchingIssuerError as exc:
+        log.error(
+            "oidc.issuer_mismatch",
+            configured_issuer=get_settings().auth.oidc.issuer,
+            # Names the declared issuer; the exception has no field for it.
+            error=exc.description,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Sign-in is misconfigured: the OIDC provider declares another issuer "
+            "than auth.oidc.issuer",
+        ) from exc
+
+
 def _local_path(target: str | None) -> str:
     """Return ``target`` if it is a path on this server, else ``/``.
 
@@ -86,7 +115,8 @@ async def login(request: Request, redirect: str | None = None):
     # Always set, so that a value left by an abandoned login is not reused.
     request.session["post_login_redirect"] = _local_path(redirect)
     callback_url = str(request.url_for("auth_callback"))
-    return await client.authorize_redirect(request, callback_url)
+    with _provider_metadata():
+        return await client.authorize_redirect(request, callback_url)
 
 
 @router.get("/callback", name="auth_callback")
@@ -94,7 +124,8 @@ async def callback(request: Request, session: SessionDep):
     """Handle the OIDC redirect back from the provider."""
     client = get_oauth().create_client(_PROVIDER)
     try:
-        token = await client.authorize_access_token(request)
+        with _provider_metadata():
+            token = await client.authorize_access_token(request)
     except OAuthError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -219,12 +250,20 @@ async def revoke_token(
     await session.commit()
 
 
+def _email_is_verified(userinfo: dict[str, Any]) -> bool:
+    """Whether the issuer vouches for the address. Some send the claim as text."""
+    return userinfo.get("email_verified") in (True, "true")
+
+
 async def upsert_user_from_userinfo(session, userinfo: dict[str, Any]) -> User:
     """Create or refresh a User row from an OIDC userinfo claim set.
 
     Admin bootstrap: on first login, if the user's email is in
     ``auth.initial_admins``, they are promoted to the ``admin`` role. The list
-    is matched case-insensitively against email addresses.
+    is matched case-insensitively against email addresses, and only counts for
+    an address the issuer says is verified: with an issuer that lets people
+    enter their own, anyone could claim a listed one. An issuer that never
+    says so can be trusted with ``auth.oidc.trust_unverified_email``.
     """
     sub = userinfo.get("sub")
     if not sub:
@@ -244,8 +283,17 @@ async def upsert_user_from_userinfo(session, userinfo: dict[str, Any]) -> User:
     result = await session.execute(select(User).where(User.subject == sub))
     user = result.scalar_one_or_none()
 
-    initial_admins = {a.lower() for a in get_settings().auth.initial_admins}
-    should_be_admin = bool(email and email.lower() in initial_admins)
+    auth = get_settings().auth
+    is_listed = bool(email and email.lower() in {a.lower() for a in auth.initial_admins})
+    should_be_admin = is_listed and (
+        _email_is_verified(userinfo) or auth.oidc.trust_unverified_email
+    )
+    if is_listed and not should_be_admin and (user is None or user.role != "admin"):
+        log.warning(
+            "user %r has an email listed in auth.initial_admins, but the issuer doesn't say it is "
+            "verified, so they are not made admin (see auth.oidc.trust_unverified_email)",
+            sub,
+        )
 
     if user is None:
         role = "admin" if should_be_admin else "user"
