@@ -1,0 +1,541 @@
+"""Limits on what upstreams send, and readers that keep to them.
+
+The mirror's HTTP client (``conda_server.mirror``) and the one for addresses
+that users give (``conda_server.upstream_client``) are separate, with a
+connection pool each, but share the limits defined here. Every answer from an
+upstream is limited in the bytes received and in the bytes they unpack to, and
+is read piece by piece, so that memory stays bounded meanwhile.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import mmap
+import re
+import threading
+import zlib
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO, Any, cast
+
+import httpx
+import msgpack
+import zstandard
+
+_KIB = 1024
+_MIB = 1024 * _KIB
+_GIB = 1024 * _MIB
+
+# --- connections, for both clients -----------------------------------------
+
+TIMEOUT = httpx.Timeout(30.0, read=120.0)
+CONNECTIONS = httpx.Limits(max_connections=32, max_keepalive_connections=16)
+MAX_REDIRECTS = 20
+# Seconds for a whole shards index or shard, redirects included. ``TIMEOUT``
+# only limits the wait for the next bytes.
+SMALL_FILE_SECONDS = 120.0
+
+# --- sizes -----------------------------------------------------------------
+#
+# Based on conda-forge, the largest public channel, as of December 2026. The
+# largest there is given with each limit. A mirror's files and imported
+# packages are limited by ``mirror.max_file_bytes`` and
+# ``upload.max_file_bytes`` instead.
+
+# Shards index: 1.0 MB received, 1.2 MB unpacked.
+INDEX_BYTES = 8 * _MIB
+# Shard: 0.9 MB received, 6.3 MB unpacked, 12,801 records of up to 5 kB.
+SHARD_RECEIVED_BYTES = 8 * _MIB
+SHARD_BYTES = 24 * _MIB
+SHARD_RECORDS = 50_000
+RECORD_BYTES = 64 * _KIB
+# repodata.json: 63 MB received, 488 MB unpacked, 850,000 entries. It has grown
+# by a quarter to a third every year.
+REPODATA_BYTES = 1 * _GIB
+REPODATA_ENTRIES = 4_000_000
+# For one import preview in all. The repodata.json files of all of
+# conda-forge's subdirs together are 2.1 GB with 3.6 million entries.
+PREVIEW_DISK_BYTES = 3 * _GIB
+PREVIEW_ENTRIES = 8_000_000
+# The shards of a large solve are 17 MB.
+PREVIEW_SHARDS_BYTES = 256 * _MIB
+# Shards indexes kept for browsing, counted unpacked. In memory they take
+# about five times as much.
+INDEX_CACHE_BYTES = 32 * _MIB
+
+# How much is unpacked, and passed on, at a time.
+CHUNK = 1 * _MIB
+# The body of a redirect is read this far, for as many seconds, so that the
+# connection can be used again. Beyond that the connection is closed.
+_REDIRECT_BYTES = 64 * _KIB
+_REDIRECT_SECONDS = 5.0
+
+
+# Content codings of a transfer that is unpacked, and those that would have to
+# be but aren't supported. Any other value of the header names no compression
+# of the transfer: some servers label a ``.tar.bz2`` with ``x-bzip2``, others
+# send "none" or a character set. The bytes are then the file's own.
+_UNPACKED_CODINGS = frozenset({"gzip", "x-gzip"})
+_UNSUPPORTED_CODINGS = frozenset({"deflate", "br", "zstd"})
+
+
+class UpstreamAnswerRefused(ValueError):
+    """An upstream's answer that this server doesn't take. Answered with 502.
+
+    A ``ValueError`` like the import's other refusals: the upstream's trouble,
+    not a failure to report.
+    """
+
+
+class UpstreamTooLarge(UpstreamAnswerRefused):
+    """An upstream's answer exceeds one of the limits."""
+
+    def __init__(self, name: str, limit: int, unit: str) -> None:
+        super().__init__(f"the upstream's {name} is over the limit of {limit} {unit}")
+
+
+# --- requests --------------------------------------------------------------
+
+
+@asynccontextmanager
+async def open_upstream(client: httpx.AsyncClient, url: str) -> AsyncIterator[httpx.Response]:
+    """GET ``url`` and yield the answer with its body unread: see ``read_body``.
+
+    Follows redirects itself, as httpx would read their bodies whole.
+    """
+    request = client.build_request("GET", url, headers={"Accept-Encoding": "gzip"})
+    auth: Any = httpx.USE_CLIENT_DEFAULT
+    for _ in range(MAX_REDIRECTS + 1):
+        response = await client.send(request, auth=auth, stream=True, follow_redirects=False)
+        try:
+            if response.next_request is None:
+                yield response
+                return
+            request = response.next_request
+            # The Authorization header stays for the same host only, and
+            # credentials in the redirect's URL are not used, as in httpx.
+            auth = httpx.Auth()
+            await _finish_redirect(response)
+        finally:
+            await response.aclose()
+    raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
+
+
+async def _finish_redirect(response: httpx.Response) -> None:
+    received = 0
+    with suppress(httpx.HTTPError, TimeoutError):
+        async with asyncio.timeout(_REDIRECT_SECONDS):
+            async for part in _raw(response):
+                received += len(part)
+                if received > _REDIRECT_BYTES:
+                    return
+
+
+def _raw(response: httpx.Response) -> AsyncIterator[bytes]:
+    """The body as it arrives, in parts of up to 64 KiB, not decoded."""
+    assert isinstance(response.stream, httpx.AsyncByteStream)
+    return aiter(response.stream)
+
+
+async def read_body(
+    response: httpx.Response, name: str, limit: int, *, received_limit: int | None = None
+) -> AsyncIterator[bytes]:
+    """Yield the body in pieces of about ``CHUNK``, without its transfer compression.
+
+    ``limit`` is for the bytes yielded, ``received_limit`` (the same if not
+    given) for those received. Raises ``UpstreamTooLarge`` past either, before
+    the transfer if the upstream announces the size. gzip is unpacked, once;
+    another compression is refused, and any other content encoding ignored.
+    ``name`` is the file's in messages.
+    """
+    codings = [
+        coding.lower()
+        for coding in response.headers.get_list("content-encoding", split_commas=True)
+        if coding.lower() in _UNPACKED_CODINGS | _UNSUPPORTED_CODINGS
+    ]
+    if len(codings) > 1 or not _UNPACKED_CODINGS.issuperset(codings):
+        raise UpstreamAnswerRefused(
+            f"the upstream's {name} is sent with content encoding "
+            f"{', '.join(codings)[:100]!r}; only gzip, once, is supported"
+        )
+    unzip = zlib.decompressobj(wbits=zlib.MAX_WBITS | 16) if codings else None
+
+    if received_limit is None:
+        received_limit = limit
+    # What can't be compressed gets a little larger as gzip.
+    allowed = received_limit + (received_limit // 1024 + 1024 if unzip else 0)
+    announced = response.headers.get("content-length", "")
+    if announced.isdecimal() and int(announced[:20]) > allowed:
+        raise UpstreamTooLarge(name, received_limit, "bytes")
+
+    received = unpacked = 0
+    piece = bytearray()
+    async for part in _raw(response):
+        received += len(part)
+        if received > allowed:
+            raise UpstreamTooLarge(name, received_limit, "bytes")
+        while part:
+            if unzip is None:
+                data, part = part, b""
+            elif unzip.eof:
+                break
+            else:
+                try:
+                    data = unzip.decompress(part, CHUNK)
+                except zlib.error as exc:
+                    raise UpstreamAnswerRefused(
+                        f"the upstream's {name} is not valid gzip: {exc}"
+                    ) from exc
+                part = unzip.unconsumed_tail
+            unpacked += len(data)
+            if unpacked > limit:
+                raise UpstreamTooLarge(name, limit, "bytes unpacked" if unzip else "bytes")
+            piece += data
+            if len(piece) >= CHUNK:
+                yield bytes(piece)
+                piece.clear()
+                # One part can unpack to many pieces.
+                await asyncio.sleep(0)
+    if unzip is not None and received and not unzip.eof:
+        raise UpstreamAnswerRefused(f"the upstream's {name} ends in the middle of its gzip data")
+    if piece:
+        yield bytes(piece)
+
+
+@dataclass(frozen=True)
+class SmallFile:
+    status: int
+    # Empty for an error status, whose body isn't read.
+    content: bytes
+    received: int
+
+
+async def fetch_msgpack_zst(
+    client: httpx.AsyncClient, url: str, name: str, *, received_limit: int, limit: int
+) -> SmallFile:
+    """Fetch a shards index or shard and return it without its zstd compression."""
+    try:
+        async with asyncio.timeout(SMALL_FILE_SECONDS), open_upstream(client, url) as response:
+            if response.status_code >= 400:
+                return SmallFile(response.status_code, b"", 0)
+            blob = b"".join([part async for part in read_body(response, name, received_limit)])
+    except TimeoutError as exc:
+        raise UpstreamAnswerRefused(
+            f"the upstream's {name} took longer than the limit of {SMALL_FILE_SECONDS:g} seconds"
+        ) from exc
+    content = await asyncio.to_thread(_unpack_zst, blob, name, limit)
+    return SmallFile(response.status_code, content, len(blob))
+
+
+def _unpack_zst(blob: bytes, name: str, limit: int) -> bytes:
+    unpacked = bytearray()
+    # Not ``decompress()``: that needs the content size in the frame header,
+    # and rattler-index writes frames without it.
+    with malformed(name), zstandard.ZstdDecompressor().stream_reader(blob) as reader:
+        while data := reader.read(min(CHUNK, limit + 1 - len(unpacked))):
+            unpacked += data
+            if len(unpacked) > limit:
+                raise UpstreamTooLarge(name, limit, "bytes unpacked")
+    return bytes(unpacked)
+
+
+# --- msgpack ---------------------------------------------------------------
+
+
+@contextmanager
+def malformed(name: str) -> Iterator[None]:
+    """Refuse an answer that can't be parsed."""
+    try:
+        yield
+    except UpstreamAnswerRefused:
+        raise
+    except (
+        msgpack.UnpackException,
+        zstandard.ZstdError,
+        ArithmeticError,
+        RecursionError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        raise UpstreamAnswerRefused(f"the upstream's {name} is malformed") from exc
+
+
+class _Reader:
+    """Walks through msgpack data without building more than one small value at a time."""
+
+    def __init__(self, raw: bytes) -> None:
+        self._raw = raw
+        # Containers are entered or taken whole by ``packed``, never built here.
+        self._unpacker = msgpack.Unpacker(
+            raw=True, max_buffer_size=max(len(raw), 1), max_array_len=0, max_map_len=0
+        )
+        self._unpacker.feed(raw)
+
+    def fields(self) -> Iterator[bytes]:
+        """The keys of the map that comes next. Read or skip the value after each."""
+        for _ in range(self._unpacker.read_map_header()):
+            yield self.string()
+
+    def string(self) -> bytes:
+        value = self._unpacker.unpack()
+        if not isinstance(value, bytes):
+            raise TypeError("not a string")
+        return value
+
+    def packed(self, name: str) -> bytes:
+        """The next value as it is, checked to be complete.
+
+        Every length it declares is then covered by data, so it can be
+        unpacked in memory proportional to its size.
+        """
+        start = self._unpacker.tell()
+        self._unpacker.skip()
+        end = self._unpacker.tell()
+        if end - start > RECORD_BYTES:
+            raise UpstreamTooLarge(name, RECORD_BYTES, "bytes for one record")
+        return self._raw[start:end]
+
+    def skip(self) -> None:
+        self._unpacker.skip()
+
+    def skip_nil(self) -> bool:
+        position = self._unpacker.tell()
+        if self._raw[position : position + 1] != b"\xc0":
+            return False
+        self._unpacker.skip()
+        return True
+
+
+def unpack_record(packed: bytes, name: str) -> Any:
+    """A value that ``read_shard`` returned, with strings as bytes."""
+    with malformed(name):
+        return msgpack.unpackb(packed, raw=True)
+
+
+@dataclass(frozen=True)
+class ShardsIndex:
+    """What is needed of a CEP-16 shards index."""
+
+    # Package name to the 32-byte sha256 of its shard.
+    shards: dict[bytes, bytes]
+    # ``info.shards_base_url`` as the upstream wrote it. Unchecked: a search
+    # doesn't use it, so a bad one must not fail there.
+    shards_base_url: Any
+
+
+def read_shards_index(raw: bytes, name: str) -> ShardsIndex:
+    shards: dict[bytes, bytes] | None = None
+    info: Any = None
+    with malformed(name):
+        reader = _Reader(raw)
+        for field in reader.fields():
+            if field == b"shards":
+                shards = {}
+                for package in reader.fields():
+                    digest = reader.string()
+                    if len(digest) != 32:
+                        raise ValueError("not a sha256")
+                    shards[package] = digest
+            elif field == b"info":
+                info = msgpack.unpackb(reader.packed(name), raw=True)
+            else:
+                reader.skip()
+        if shards is None:
+            raise ValueError("no shards")
+    return ShardsIndex(
+        shards=shards,
+        shards_base_url=info.get(b"shards_base_url") if isinstance(info, dict) else None,
+    )
+
+
+def read_shard(raw: bytes, name: str) -> Iterator[tuple[str, bytes, bytes]]:
+    """Yield section, file name and record of each package in a CEP-16 shard.
+
+    Records come still packed, for ``unpack_record``.
+    """
+    records = 0
+    with malformed(name):
+        reader = _Reader(raw)
+        for field in reader.fields():
+            # Other fields count too, so that there can't be any number of them.
+            records += 1
+            if field not in (b"packages", b"packages.conda"):
+                reader.skip()
+            elif not reader.skip_nil():
+                for filename in reader.fields():
+                    records += 1
+                    if records > SHARD_RECORDS:
+                        break
+                    yield field.decode(), filename, reader.packed(name)
+            if records > SHARD_RECORDS:
+                raise UpstreamTooLarge(name, SHARD_RECORDS, "records")
+
+
+# --- repodata.json ---------------------------------------------------------
+
+
+class Budget:
+    """A limit that several files share. Used from several threads."""
+
+    def __init__(self, what: str, limit: int, unit: str) -> None:
+        self._what, self._limit, self._unit = what, limit, unit
+        self._used = 0
+        self._lock = threading.Lock()
+
+    def take(self, amount: int) -> None:
+        with self._lock:
+            if self._used + amount > self._limit:
+                raise UpstreamTooLarge(self._what, self._limit, self._unit)
+            self._used += amount
+
+    def give_back(self, amount: int) -> None:
+        with self._lock:
+            self._used -= amount
+
+
+class LimitedFile:
+    """Writes to a file up to a limit of its own and within a shared one."""
+
+    def __init__(self, file: IO[bytes], name: str, limit: int, disk: Budget) -> None:
+        self._file, self._name, self._limit, self._disk = file, name, limit, disk
+        self.written = 0
+        # Every entry of a map or list is followed by a comma, but the last.
+        self.commas = 0
+
+    def write(self, data: bytes) -> int:
+        if self.written + len(data) > self._limit:
+            raise UpstreamTooLarge(self._name, self._limit, "bytes unpacked")
+        self._disk.take(len(data))
+        self.written += len(data)
+        if self.commas <= _UNCOUNTED_ENTRIES:
+            self.commas += data.count(b",")
+        return self._file.write(data)
+
+
+async def download_repodata(
+    response: httpx.Response, name: str, path: Path, disk: Budget, entries: Budget
+) -> None:
+    """Write a ``repodata.json`` or ``repodata.json.zst`` to ``path``, unpacked."""
+    with path.open("wb") as file:
+        out = LimitedFile(file, name, REPODATA_BYTES, disk)
+        # Passes on what it unpacks in pieces of 128 KiB.
+        unpack = (
+            zstandard.ZstdDecompressor().stream_writer(cast(IO[bytes], out), closefd=False)
+            if name.endswith(".zst")
+            else out
+        )
+        async for part in read_body(response, name, REPODATA_BYTES):
+            with malformed(name):
+                await asyncio.to_thread(unpack.write, part)
+    count = out.commas
+    if count > _UNCOUNTED_ENTRIES:
+        count = await asyncio.to_thread(_count_entries, path, name)
+    entries.take(count)
+
+
+# Up to so many commas a file isn't counted: it has no more entries than that.
+_UNCOUNTED_ENTRIES = 500_000
+
+# How far one match goes, at most. ``re`` keeps the interpreter lock during a
+# match, so other threads, the event loop's included, wait for its end.
+_COUNT_STEP = 64 * _KIB
+
+_FLAT = rb'[^"{}\[\]]*+'
+_STRING = rb'"[^"\\]*+(?:\\.[^"\\]*+)*+"'
+
+
+def _nested(inner: bytes) -> bytes:
+    """A JSON map or list whose values are matched by ``inner``."""
+    return rb"[{\[]" + _FLAT + rb"(?:(?:" + inner + rb")" + _FLAT + rb")*+[}\]]"
+
+
+_RECORD = re.compile(
+    _FLAT
+    + _STRING
+    + rb"\s*+:\s*+"
+    + _nested(_STRING + b"|" + _nested(_STRING + b"|" + _nested(_STRING))),
+    re.DOTALL,
+)
+_TOKEN = re.compile(_FLAT + rb"(" + _STRING + rb"|[{}\[\]])", re.DOTALL)
+# What a token starts with, and what a string holds. Both can go on from
+# wherever a match of theirs ended: that is never within an escape.
+_PLAIN = re.compile(_FLAT)
+_TEXT = re.compile(rb'[^"\\]*+(?:\\.[^"\\]*+)*+', re.DOTALL)
+
+
+def _count_entries(path: Path, name: str) -> int:
+    """How many entries rattler could find in a ``repodata.json``, at most.
+
+    rattler keeps every file name in memory, whatever its record holds. Here a
+    record of up to ``RECORD_BYTES`` counts as one entry. Anything larger is
+    entered, and each string and bracket in it counts, as they do outside of
+    records.
+    """
+    count = depth = position = 0
+    # The last string in the outermost map: the section, once inside one.
+    section: str | None = None
+    section_start = 0
+    with path.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        while True:
+            # Packages are one level deeper in "v3", which has a map for each format.
+            record = None
+            if depth >= (3 if section == "v3" else 2):
+                record = _RECORD.match(data, position, position + RECORD_BYTES)
+            if record is not None:
+                position = record.end()
+            else:
+                token = _next_token(data, position)
+                if token is None:
+                    return count
+                start, position = token
+                first = data[start]
+                if first in b"{[":
+                    if depth == 1:
+                        section_start = start
+                    depth += 1
+                elif first in b"}]":
+                    depth -= 1
+                elif depth == 1:
+                    section = _short_text(data, start, position)
+            count += 1
+            if count > REPODATA_ENTRIES:
+                raise UpstreamTooLarge(name, REPODATA_ENTRIES, "entries")
+            if section == "info" and depth > 1 and position - section_start > RECORD_BYTES:
+                # rattler keeps more of this one than of a package.
+                raise UpstreamTooLarge(name, RECORD_BYTES, "bytes for its info")
+
+
+def _next_token(data: mmap.mmap, position: int) -> tuple[int, int] | None:
+    """Where the next string or bracket starts and ends, None if none is complete."""
+    token = _TOKEN.match(data, position, position + _COUNT_STEP)
+    if token is not None:
+        return token.span(1)
+    # It ends beyond the step, or the file does.
+    start = _end_of_run(_PLAIN, data, position)
+    if start == len(data):
+        return None
+    if data[start] != ord('"'):
+        return start, start + 1
+    end = _end_of_run(_TEXT, data, start + 1)
+    # Other than at a quote, the file ends within the string.
+    return (start, end + 1) if data[end : end + 1] == b'"' else None
+
+
+def _end_of_run(pattern: re.Pattern[bytes], data: mmap.mmap, position: int) -> int:
+    """Where the text that ``pattern`` matches ends, found step by step."""
+    while match := pattern.match(data, position, position + _COUNT_STEP):
+        if match.end() == position:
+            break
+        position = match.end()
+    return position
+
+
+def _short_text(data: mmap.mmap, start: int, end: int) -> str | None:
+    """The string at ``start``, unescaped. None for one too long to be a section's name."""
+    try:
+        return str(json.loads(data[start:end])) if end - start < 100 else None
+    except ValueError:
+        return None

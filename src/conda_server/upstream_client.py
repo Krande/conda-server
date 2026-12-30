@@ -26,10 +26,9 @@ import httpx
 
 from conda_server.config import get_settings
 from conda_server.logging import get_logger
+from conda_server.upstream_limits import CONNECTIONS, MAX_REDIRECTS, TIMEOUT
 
 log = get_logger(__name__)
-
-_LIMITS = httpx.Limits(max_connections=32, max_keepalive_connections=16)
 
 # Written out rather than left to ``ipaddress.is_global``: that one is true for
 # multicast and for IPv4 embedded in NAT64 addresses, and its tables differ
@@ -174,9 +173,9 @@ class _DirectTransport(httpx.AsyncHTTPTransport):
     def __init__(self) -> None:
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=httpx.create_ssl_context(),
-            max_connections=_LIMITS.max_connections,
-            max_keepalive_connections=_LIMITS.max_keepalive_connections,
-            keepalive_expiry=_LIMITS.keepalive_expiry,
+            max_connections=CONNECTIONS.max_connections,
+            max_keepalive_connections=CONNECTIONS.max_keepalive_connections,
+            keepalive_expiry=CONNECTIONS.keepalive_expiry,
             network_backend=_CheckedBackend(),
         )
 
@@ -219,7 +218,7 @@ class _UpstreamTransport(httpx.AsyncBaseTransport):
             if not allowed:
                 raise _refusal(host)
         if proxy not in self._proxied:
-            self._proxied[proxy] = httpx.AsyncHTTPTransport(proxy=proxy, limits=_LIMITS)
+            self._proxied[proxy] = httpx.AsyncHTTPTransport(proxy=proxy, limits=CONNECTIONS)
         return await self._proxied[proxy].handle_async_request(request)
 
     async def aclose(self) -> None:
@@ -236,7 +235,8 @@ def get_upstream_client() -> httpx.AsyncClient:
         _client = httpx.AsyncClient(
             transport=_UpstreamTransport(),
             follow_redirects=True,
-            timeout=httpx.Timeout(30.0, read=120.0),
+            max_redirects=MAX_REDIRECTS,
+            timeout=TIMEOUT,
         )
     return _client
 

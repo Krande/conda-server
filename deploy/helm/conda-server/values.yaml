@@ -207,7 +207,8 @@ resources:
 # checked and sent to storage. At most, each of these keeps this many files
 # of up to app.uploadMaxFileBytes:
 #   an upload request 1, a running import job 4, a running reindex 1
-# plus about 2 GiB for upstream repodata during import previews.
+# plus about 2 GiB for upstream repodata during import previews. One preview
+# is refused past 3 GiB; only very large channels without shards come near.
 #
 # The default fits 4 uploads and 1 import job at once, with files of 1 GiB:
 #   (4 + 4) x 1 GiB + 2 GiB
