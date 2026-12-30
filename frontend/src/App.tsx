@@ -41,7 +41,7 @@ export default function App() {
           element={
             <RequireAdmin
               signInDescription="The admin dashboard is restricted to signed-in admins."
-              description="Your account is not an admin. Ask an existing admin to add your email to auth.initial_admins, then sign in again."
+              description="Your account is not an admin. Ask whoever runs the server to add your email to auth.initial_admins, then sign in again. The sign-in provider has to mark it as verified."
             />
           }
         >

@@ -52,6 +52,10 @@ class OIDCSettings(Section):
     client_id: str | None = None
     client_secret: str | None = None
     scopes: list[str] = Field(default_factory=lambda: ["openid", "email", "profile"])
+    # Only for an issuer that never sends ``email_verified`` and doesn't let
+    # people set their own address: anyone it gives an address listed in
+    # ``auth.initial_admins`` becomes an admin.
+    trust_unverified_email: bool = False
 
 
 class AuthSettings(Section):
