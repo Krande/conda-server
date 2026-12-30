@@ -22,7 +22,7 @@ from conda_server.auth import hash_token
 from conda_server.backfill import backfill_about_batch, count_pending
 from conda_server.config import get_settings
 from conda_server.db import get_sessionmaker
-from conda_server.models import ApiKey, Channel, Package, PackageVersion, User
+from conda_server.models import ApiKey, AuditLog, Channel, Package, PackageVersion, User
 from conda_server.publish import run_reindex_by_name
 
 from .test_channel_write_lock import (  # noqa: F401 - autouse fixture
@@ -344,6 +344,8 @@ async def test_the_metadata_backfill_reads_both_files(backend, upload):
         ("pkg-a-1.0-h1", "archive build='h0' disagrees with filename 'h1'"),
         ("pkg-a-1.0-H0", "archive build='h0' disagrees with filename 'H0'"),
         ("pkg-a-1.0-h0 (1)", "archive build='h0' disagrees with filename 'h0 (1)'"),
+        ("pkg-a-1.0-h0.tar.bz2", "archive build='h0' disagrees with filename 'h0.tar.bz2'"),
+        ("pkg-a-1.0-h0.conda", "archive build='h0' disagrees with filename 'h0.conda'"),
     ],
 )
 async def test_an_archive_under_another_name_is_refused(local_storage, upload, filename, error):
@@ -379,8 +381,9 @@ async def test_a_refused_archive_does_not_stop_its_batch(local_storage, client):
         ("pkg-a", "1!2.0+local.1", "0"),
         ("pkg-a", "1.0_1", "0"),
         # Not what the tools write, but the name matches all the same.
-        ("pkg-a", "1.0-1", "0"),
         ("pkg-a", "1.0", "h0-1"),
+        ("pkg-a", "1.0", "h0.tar.bz2"),
+        ("pkg-a", "1.0", "h0.conda"),
     ],
 )
 async def test_an_unusual_name_that_matches_is_accepted(
@@ -393,6 +396,17 @@ async def test_an_unusual_name_that_matches_is_accepted(
         blobs[filename] = archive(filename, name=name, version=version, build=build)
         assert await upload(filename, blobs[filename]) == ("stored", None)
     await _assert_holds(local_storage, blobs, name=name)
+
+
+async def test_a_version_with_a_dash_is_refused(local_storage, upload):
+    """py-rattler doesn't read such an archive, so its name is never compared."""
+    await _setup()
+    for suffix in (".conda", ".tar.bz2"):
+        filename = f"pkg-a-1.0-1-0{suffix}"
+        status, error = await upload(filename, archive(filename, version="1.0-1", build="0"))
+        assert status == "error"
+        assert "cannot parse archive" in error
+    await _assert_holds(local_storage, {})
 
 
 async def test_the_case_of_a_package_name_may_differ(local_storage, upload):
@@ -451,3 +465,137 @@ async def test_a_file_ends_up_with_one_row_under_its_own_package(
         assert await upload(CONDA, blob) == ("stored", None)
     await _assert_holds(backend, {CONDA: blob})
     assert (await client.get(f"/ch/linux-64/{CONDA}", cookies=cookies)).content == blob
+
+
+@pytest.mark.parametrize("wrong_higher", [True, False])
+async def test_reindex_reads_archive_when_file_has_two_rows(backend, client, wrong_higher):
+    """Neither id order lets a stale duplicate row with the same size win."""
+    cookies = await _setup()
+    blob = archive(CONDA)
+    resp = await client.post(
+        "/api/channels/ch/packages",
+        files=[("files", (CONDA, blob, "application/octet-stream"))],
+        cookies=cookies,
+    )
+    assert resp.status_code == 202, resp.text
+    assert resp.json()["results"][0]["status"] == "stored"
+
+    wrong_sha = "0" * 64
+    wrong_info = {
+        "name": "pkg-b",
+        "version": "2.0",
+        "build": "h0",
+        "build_number": 0,
+        "subdir": "linux-64",
+        "size": len(blob),
+        "sha256": wrong_sha,
+        "depends": [],
+        "constrains": [],
+    }
+    async with get_sessionmaker()() as session:
+        channel = (await session.execute(select(Channel))).scalar_one()
+        wrong_pkg = Package(channel_id=channel.id, name="pkg-b")
+        session.add(wrong_pkg)
+        await session.flush()
+        right_row = (await session.execute(select(PackageVersion))).scalar_one()
+        if wrong_higher:
+            wrong_row = PackageVersion(
+                package_id=wrong_pkg.id,
+                version="2.0",
+                build="h0",
+                subdir="linux-64",
+                filename=CONDA,
+                size=len(blob),
+                sha256=wrong_sha,
+                info=wrong_info,
+            )
+            session.add(wrong_row)
+            await session.flush()
+            assert wrong_row.id > right_row.id
+        else:
+            right_copy = PackageVersion(
+                package_id=right_row.package_id,
+                version=right_row.version,
+                build=right_row.build,
+                build_number=right_row.build_number,
+                subdir=right_row.subdir,
+                filename=right_row.filename,
+                size=right_row.size,
+                sha256=right_row.sha256,
+                md5=right_row.md5,
+                depends=list(right_row.depends or []),
+                constrains=list(right_row.constrains or []),
+                info=dict(right_row.info or {}),
+            )
+            right_row.package_id = wrong_pkg.id
+            right_row.version = "2.0"
+            right_row.build = "h0"
+            right_row.size = len(blob)
+            right_row.sha256 = wrong_sha
+            right_row.info = wrong_info
+            await session.flush()
+            session.add(right_copy)
+            await session.flush()
+            assert right_row.id < right_copy.id
+        await session.commit()
+
+    await _reindex(backend)
+    await _assert_holds(backend, {CONDA: blob})
+
+
+async def test_file_under_two_packages_can_be_downloaded_and_deleted_before_reindex(
+    backend, upload, client
+):
+    cookies = await _setup()
+    blob = archive(CONDA)
+    assert await upload(CONDA, blob) == ("stored", None)
+    await _misfile(CONDA, keep=True)
+
+    head = await client.head(f"/ch/linux-64/{CONDA}", cookies=cookies)
+    assert head.status_code == 200
+    resp = await client.get(f"/ch/linux-64/{CONDA}", cookies=cookies)
+    assert resp.status_code == 200
+    assert resp.content == blob
+
+    deleted = await client.delete(f"/api/channels/ch/packages/linux-64/{CONDA}", cookies=cookies)
+    assert deleted.status_code == 204
+    await _assert_holds(backend, {})
+    async with get_sessionmaker()() as session:
+        audits = list(
+            (
+                await session.execute(select(AuditLog).where(AuditLog.action == "package.delete"))
+            ).scalars()
+        )
+        assert len(audits) == 1
+        assert audits[0].target == CONDA
+
+
+async def test_import_of_build_with_dash_uses_archive_package_name(
+    backend,
+    client,
+    stub_upstream,  # noqa: F811
+):
+    cookies = await _setup()
+    blobs = {
+        f"pkg-a-1.0-h0-1{suffix}": archive(f"pkg-a-1.0-h0-1{suffix}", build="h0-1")
+        for suffix in (".conda", ".tar.bz2")
+    }
+    for filename, blob in blobs.items():
+        stub_upstream.objects[f"/linux-64/{filename}"] = blob
+
+    resp = await client.post(
+        "/api/channels/ch/import",
+        json={
+            "upstream_url": "https://up.example",
+            "packages": [{"subdir": "linux-64", "filename": f} for f in blobs],
+        },
+        cookies=cookies,
+    )
+    assert resp.status_code == 202, resp.text
+    await _await_import_jobs()
+    job = (await client.get(resp.json()["status_url"], cookies=cookies)).json()
+    assert (job["status"], job["completed_count"], job["failed_count"]) == ("completed", 2, 0)
+    assert {(r["filename"], r["name"], r["version"], r["build"]) for r in job["results"]} == {
+        (filename, "pkg-a", "1.0", "h0-1") for filename in blobs
+    }
+    await _assert_holds(backend, blobs, name="pkg-a")

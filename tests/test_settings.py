@@ -37,6 +37,7 @@ SECTIONS = {
         "client_id": "client",
         "client_secret": "client-key",
         "scopes": ["openid"],
+        "trust_unverified_email": True,
     },
     "logging": {"level": "DEBUG", "format": "console"},
     "upload": {"max_file_bytes": 1, "max_total_bytes": 2},

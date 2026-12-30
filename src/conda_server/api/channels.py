@@ -21,6 +21,8 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from conda_server import audit
@@ -69,7 +71,7 @@ from conda_server.metrics import (
     UPLOAD_BYTES,
     UPLOADS_TOTAL,
 )
-from conda_server.mirror_listing import parse_conda_filename
+from conda_server.mirror_listing import parse_conda_filename, strip_archive_suffix
 from conda_server.models import (
     Channel,
     ChannelMember,
@@ -81,11 +83,13 @@ from conda_server.models import (
     User,
 )
 from conda_server.package_about import read_package_about
+from conda_server.package_values import check_package_values
 from conda_server.publish import (
     MAX_STAGED_MEMORY,
     UPLOAD_CHUNK,
     VALID_SUBDIRS,
     ChannelGone,
+    MirrorChannel,
     PackageExists,
     StagedPackage,
     channel_is_gone,
@@ -362,8 +366,15 @@ async def trigger_reindex(
     those a routine pass already suspects. It reads the whole channel, so
     it is the deliberate repair for an index known to be wrong, not
     something to schedule.
+
+    Mirror channels are rejected because their index is the upstream's.
     """
     _ = name
+    if channel.mirror_url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="cannot reindex a mirror channel",
+        )
     await audit.record(
         session,
         user,
@@ -723,7 +734,8 @@ async def record_uploads(
 
 class ImportItem(BaseModel):
     subdir: str = Field(..., max_length=32)
-    filename: str = Field(..., max_length=512)
+    # Postgres can't store a NUL character, not even in the job's progress.
+    filename: str = Field(..., max_length=512, pattern=r"^[^\x00]*$")
 
 
 class ImportRequest(BaseModel):
@@ -814,7 +826,7 @@ def _virtual_packages_for(subdirs: set[str]) -> list[rattler.GenericVirtualPacka
                 rattler.GenericVirtualPackage(
                     rattler.PackageName(name),
                     rattler.Version(version),
-                    build,
+                    rattler.BuildString(build),
                 )
             )
     return out
@@ -833,11 +845,6 @@ def _get_solver_gateway() -> rattler.Gateway:
         _GATEWAY_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         _GATEWAY = rattler.Gateway(cache_dir=_GATEWAY_CACHE_DIR)
     return _GATEWAY
-
-
-def _without_suffix(filename: str) -> str:
-    """The part of a file name that both formats of a build share."""
-    return filename.removesuffix(".conda").removesuffix(".tar.bz2")
 
 
 @router.post("/{name}/import/preview", response_model=PreviewResult)
@@ -964,7 +971,7 @@ async def import_preview(
     # so picks are recognised by build and listed under the names picked.
     picked: dict[tuple[str, str], list[str]] = {}
     for p in payload.packages:
-        names = picked.setdefault((p.subdir, _without_suffix(p.filename)), [])
+        names = picked.setdefault((p.subdir, strip_archive_suffix(p.filename) or p.filename), [])
         if p.filename not in names:
             names.append(p.filename)
     existing_result = await session.execute(
@@ -983,14 +990,14 @@ async def import_preview(
         item = PreviewItem(
             name=package_name_str(r.name),
             version=str(r.version),
-            build=r.build,
+            build=str(r.build),
             subdir=r.subdir,
             filename=r.file_name,
             size=r.size,
             depends=list(r.depends or []),
         )
         key = (r.subdir, r.file_name)
-        if chosen := picked.get((r.subdir, _without_suffix(r.file_name))):
+        if chosen := picked.get((r.subdir, strip_archive_suffix(r.file_name) or r.file_name)):
             direct += [
                 item
                 if filename == r.file_name
@@ -1104,19 +1111,6 @@ async def import_packages(
     session.add(job)
     await session.commit()
     await session.refresh(job)
-
-    # Pre-create Package rows for every distinct name in the payload.
-    # The parallel runner inserts PackageVersion rows but never touches
-    # the Package table — keeps us off the (channel_id, name) unique
-    # constraint when two parallel workers would otherwise race.
-    distinct_names: set[str] = set()
-    for item in payload.packages:
-        parsed = parse_conda_filename(item.filename)
-        if parsed is not None:
-            distinct_names.add(parsed[0])
-    for pkg_name in distinct_names:
-        await _get_or_create_package_row(session, channel.id, pkg_name)
-    await session.commit()
 
     items = [(it.subdir, it.filename) for it in payload.packages]
     task = asyncio.create_task(
@@ -1432,11 +1426,7 @@ async def _import_one_package(
         if archive_subdir != subdir:
             raise ValueError(f"archive declares subdir={archive_subdir!r}, expected {subdir!r}")
         archive_name, fn_version, fn_build = check_archive_name(index, filename)
-        parsed = parse_conda_filename(filename)
-        assert parsed is not None  # validated above
-        # The package row that import_packages made for this file. The
-        # reindex moves the file if the archive spells the name otherwise.
-        fn_name = parsed[0]
+        check_package_values(archive_name, index, filename)
 
         size = os.path.getsize(tmp_path)
 
@@ -1461,7 +1451,7 @@ async def _import_one_package(
         # reindex will find these rows existing and update other fields
         # (sha/size from rattler-built repodata) without touching
         # imported_from — it's not in `_apply_version`'s field list.
-        pkg = await _get_or_create_package_row(session, channel.id, fn_name)
+        pkg = await _get_or_create_package_row(session, channel.id, archive_name)
         await session.flush()
         ts = int(index.timestamp.timestamp() * 1000) if getattr(index, "timestamp", None) else None
         version_row = PackageVersion(
@@ -1497,7 +1487,7 @@ async def _import_one_package(
             {
                 "status": "stored",
                 "size": written,
-                "name": fn_name,
+                "name": archive_name,
                 "version": fn_version,
                 "build": fn_build,
                 "imported_from": upstream_object_url,
@@ -1509,18 +1499,20 @@ async def _import_one_package(
             os.unlink(tmp_path)
 
 
-async def _get_or_create_package_row(session, channel_id: int, name: str) -> Package:
+async def _get_or_create_package_row(session: AsyncSession, channel_id: int, name: str) -> Package:
     """Mirror of indexer._get_or_create_package, scoped here to avoid an
-    import cycle. Idempotent."""
-    result = await session.execute(
-        select(Package).where(Package.channel_id == channel_id, Package.name == name)
+    import cycle. Idempotent even under concurrent inserts."""
+    stmt = select(Package).where(Package.channel_id == channel_id, Package.name == name)
+    pkg = (await session.execute(stmt)).scalar_one_or_none()
+    if pkg is not None:
+        return pkg
+    insert_fn = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+    await session.execute(
+        insert_fn(Package)
+        .values(channel_id=channel_id, name=name)
+        .on_conflict_do_nothing(index_elements=["channel_id", "name"])
     )
-    pkg = result.scalar_one_or_none()
-    if pkg is None:
-        pkg = Package(channel_id=channel_id, name=name)
-        session.add(pkg)
-        await session.flush()
-    return pkg
+    return (await session.execute(stmt)).scalar_one()
 
 
 @router.delete(
@@ -1565,8 +1557,8 @@ async def delete_package(
             PackageVersion.filename == filename,
         )
     )
-    version = result.scalar_one_or_none()
-    if version is None:
+    versions = list(result.scalars())
+    if not versions:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="package version not found"
         )
@@ -1586,17 +1578,19 @@ async def delete_package(
         with contextlib.suppress(FileNotFoundError):
             await storage.delete(key)
 
-        package_id = version.package_id
-        await session.delete(version)
+        package_ids = {v.package_id for v in versions}
+        for version in versions:
+            await session.delete(version)
         await session.flush()
 
-        remaining = await session.execute(
-            select(PackageVersion).where(PackageVersion.package_id == package_id).limit(1)
-        )
-        if remaining.scalar_one_or_none() is None:
-            pkg = await session.get(Package, package_id)
-            if pkg is not None:
-                await session.delete(pkg)
+        for package_id in package_ids:
+            remaining = await session.execute(
+                select(PackageVersion.id).where(PackageVersion.package_id == package_id).limit(1)
+            )
+            if remaining.scalar_one_or_none() is None:
+                pkg = await session.get(Package, package_id)
+                if pkg is not None:
+                    await session.delete(pkg)
 
         await audit.record(
             session,
@@ -1883,6 +1877,9 @@ async def _reindex_background(channel_name: str, verify: bool = False) -> None:
     """
     try:
         await run_reindex_by_name(channel_name, get_storage(), verify=verify)
+    except MirrorChannel as exc:
+        # Deleted and created again as a mirror since this was queued.
+        log.warning("reindex.refused", channel=channel_name, error=str(exc))
     except Exception as exc:
         report_exception(exc, kind="reindex", where="reindex")
         log.exception("reindex.failed", channel=channel_name, error=str(exc))

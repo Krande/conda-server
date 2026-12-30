@@ -59,17 +59,22 @@ class _Package:
     versions: list[_PackageVersion] = field(default_factory=list)
 
 
+def strip_archive_suffix(filename: str) -> str | None:
+    """Drop one conda archive ending (``.conda`` or ``.tar.bz2``), or ``None``."""
+    for suffix in (".conda", ".tar.bz2"):
+        if filename.endswith(suffix):
+            return filename.removesuffix(suffix)
+    return None
+
+
 def parse_conda_filename(filename: str) -> tuple[str, str, str] | None:
     """Split ``<name>-<version>-<build>.<ext>`` into its three components.
 
     Returns None for anything that isn't a recognizable conda artifact.
     Shared with the upload validator in the channels API.
     """
-    if filename.endswith(".conda"):
-        stem = filename[:-6]
-    elif filename.endswith(".tar.bz2"):
-        stem = filename[:-8]
-    else:
+    stem = strip_archive_suffix(filename)
+    if stem is None:
         return None
     # Split off build then version from the right — names may contain
     # hyphens (e.g. "libxml-python"), but versions and builds never do.

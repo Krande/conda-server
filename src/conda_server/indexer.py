@@ -339,16 +339,25 @@ async def _known_entries(
     row that has one can be republished without touching object storage.
     Rows that stored something unusable fall back to their own columns,
     which carry everything repodata strictly requires.
+
+    A file with more than one row is omitted so the caller reads its
+    archive instead of trusting whichever row happens to win.
     """
     result = await session.execute(
         select(PackageVersion, Package.name)
         .join(Package, PackageVersion.package_id == Package.id)
         .where(Package.channel_id == channel.id)
-        # Of two rows for one file, the later one describes it.
-        .order_by(PackageVersion.id)
     )
     entries: dict[tuple[str, str], dict[str, Any]] = {}
+    ambiguous: set[tuple[str, str]] = set()
     for row, package_name in result:
+        key = (row.subdir, row.filename)
+        if key in ambiguous:
+            continue
+        if key in entries:
+            del entries[key]
+            ambiguous.add(key)
+            continue
         info = dict(row.info or {})
         if not all(info.get(k) for k in ("name", "version", "build")):
             info = {
@@ -368,7 +377,7 @@ async def _known_entries(
                 info["timestamp"] = int(row.package_timestamp.timestamp() * 1000)
         if row.size is not None:
             info["size"] = row.size
-        entries[(row.subdir, row.filename)] = info
+        entries[key] = info
     return entries
 
 
@@ -394,7 +403,7 @@ async def _entry_from_archive(
     fd, tmp_path = tempfile.mkstemp(suffix=suffix)
     try:
         sha = hashlib.sha256()
-        md5 = hashlib.md5()
+        md5 = hashlib.md5(usedforsecurity=False)
         written = 0
         try:
             with os.fdopen(fd, "wb") as tmp:
@@ -441,7 +450,7 @@ def repodata_entry(
     entry: dict[str, Any] = {
         "name": _index_name(index),
         "version": str(index.version),
-        "build": index.build,
+        "build": str(index.build),
         "build_number": int(index.build_number or 0),
         "subdir": index.subdir,
         "size": size,
