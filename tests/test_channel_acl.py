@@ -105,7 +105,7 @@ async def test_writer_can_upload(app, client, tmp_path):
     try:
         with (
             patch(
-                "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+                "conda_server.publish.rattler.IndexJson.from_package_archive",
                 return_value=_stub_index(subdir="noarch"),
             ),
             patch("conda_server.api.channels._reindex_background"),

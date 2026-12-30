@@ -25,7 +25,7 @@ from rattler.exceptions import IoError
 from sqlalchemy import select
 
 from conda_server import upstream_client
-from conda_server.api import channels as channels_api
+from conda_server.api import channel_imports
 from conda_server.auth import hash_token
 from conda_server.backfill import backfill_about_batch
 from conda_server.config import reset_settings
@@ -220,7 +220,7 @@ async def _import(client, *filenames: str) -> dict:
         headers=HEADERS,
     )
     assert response.status_code == 202, response.text
-    await asyncio.gather(*channels_api._RUNNING_IMPORTS)
+    await asyncio.gather(*channel_imports._RUNNING_IMPORTS)
     status = await client.get(response.json()["status_url"], headers=HEADERS)
     return status.json()
 

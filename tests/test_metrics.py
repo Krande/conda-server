@@ -79,7 +79,7 @@ async def test_upload_increments_upload_counters(app, client, tmp_path):
         files = [("files", ("m-1.0-0.conda", body, "application/octet-stream"))]
         with (
             patch(
-                "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+                "conda_server.publish.rattler.IndexJson.from_package_archive",
                 return_value=_stub_index(subdir="noarch", name="m"),
             ),
             patch("conda_server.api.channels._reindex_background"),

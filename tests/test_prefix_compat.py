@@ -59,7 +59,7 @@ def store(tmp_path):
 @pytest.fixture
 def stub_rattler():
     with patch(
-        "conda_server.api.channels.rattler.IndexJson.from_package_archive",
+        "conda_server.publish.rattler.IndexJson.from_package_archive",
         return_value=_stub_index(
             subdir="linux-64", name="xtensor", version="0.25.0", build="hf036a51_0"
         ),

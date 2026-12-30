@@ -21,7 +21,7 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError
 from typer.testing import CliRunner
 
-from conda_server import cleanup, cli
+from conda_server import cleanup, cli, import_job
 from conda_server import storage as storage_module
 from conda_server.api import channels as channels_api
 from conda_server.config import StorageSettings, reset_settings
@@ -76,7 +76,7 @@ def local_storage(tmp_path):
 def reported(monkeypatch) -> list[BaseException]:
     """The exceptions handed to the failure reporter by background work."""
     seen: list[BaseException] = []
-    for module in (channels_api, cleanup):
+    for module in (channels_api, import_job, cleanup):
         monkeypatch.setattr(module, "report_exception", lambda exc, **_: seen.append(exc))
     return seen
 
@@ -269,12 +269,12 @@ async def _import_while(seeded, local_storage, monkeypatch, action) -> None:
             timestamp=None,
         )
 
-    monkeypatch.setattr(channels_api.rattler.IndexJson, "from_package_archive", _index)
-    monkeypatch.setattr(channels_api, "_IMPORT_CONCURRENCY", 1)
-    monkeypatch.setattr(channels_api, "get_upstream_client", _Upstream)
+    monkeypatch.setattr(import_job.rattler.IndexJson, "from_package_archive", _index)
+    monkeypatch.setattr(import_job, "_IMPORT_CONCURRENCY", 1)
+    monkeypatch.setattr(import_job, "get_upstream_client", _Upstream)
     storage_module.set_storage(_DuringUpload(local_storage, action))
     suffixes = ("conda", "tar.bz2")
-    await channels_api._run_import_job(
+    await import_job._run_import_job(
         job_id=seeded.imported,
         channel_id=seeded.channel,
         channel_name="one",

@@ -17,7 +17,7 @@ import pytest
 import typer
 from sqlalchemy import select
 
-from conda_server import cli, publish
+from conda_server import cli, import_job, publish
 from conda_server.api import channels as channels_api
 from conda_server.api import prefix_compat
 from conda_server.auth import hash_token
@@ -361,9 +361,10 @@ async def test_reindex_of_a_channel_deleted_while_it_waited(
     cookie = await _seed("ch")
     await local_storage.put(KEY, make_archive("1.0.0", payload_size=256))
     reported = []
-    monkeypatch.setattr(channels_api, "report_exception", lambda exc, **_: reported.append(exc))
     log = MagicMock()
-    monkeypatch.setattr(channels_api, "log", log)
+    for module in (channels_api, import_job):
+        monkeypatch.setattr(module, "report_exception", lambda exc, **_: reported.append(exc))
+        monkeypatch.setattr(module, "log", log)
     results = {
         r: REINDEX_RUNS.labels(channel="ch", result=r) for r in ("missing", "failure", "success")
     }
@@ -378,7 +379,7 @@ async def test_reindex_of_a_channel_deleted_while_it_waited(
             )
             session.add(job)
             await session.commit()
-        run = channels_api._run_import_job(
+        run = import_job._run_import_job(
             job_id=job.id,
             channel_id=1,
             channel_name="ch",
