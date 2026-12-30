@@ -106,6 +106,9 @@ async def channel_write_lock(session: AsyncSession, channel_id: int) -> AsyncIte
     ends, so callers should commit or roll back promptly after leaving
     the block; until then another process waits, which is the point.
 
+    The wait can be long, so callers end the transaction of their earlier
+    reads first: an open one keeps a connection of the pool all the while.
+
     SQLite has no advisory locks and is a single-process deployment, so
     there the in-process lock is the whole story.
     """
@@ -540,6 +543,8 @@ async def run_reindex(
     name = channel.name
     with REINDEX_DURATION.labels(channel=name).time():
         try:
+            # Gives the connection back to the pool during the wait.
+            await session.commit()
             async with channel_write_lock(session, channel.id):
                 await require_channel(session, channel)
                 outcome = await reindex_channel(session, storage, channel, verify=verify)
