@@ -1,3 +1,6 @@
+// @ts-expect-error -- the project has no type declarations for Node
+import { spawnSync } from "node:child_process";
+
 import { strToU8, zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -116,6 +119,25 @@ function conda(infoTarZst: Uint8Array): Uint8Array {
   );
 }
 
+/** A ZIP64 archive whose only entry says that its sizes are in a ZIP64 extra
+ *  field, but has no extra field. */
+function zip64WithoutExtraField(): Uint8Array {
+  const [entry, end64, locator, end] = [46 + 1, 56, 20, 22].map((n) => new DataView(new ArrayBuffer(n)));
+  entry.setUint32(0, 0x02014b50, true);
+  entry.setUint32(20, 0xffffffff, true); // compressed size
+  entry.setUint16(28, 1, true); // name length
+  entry.setUint8(46, 0x61);
+  end64.setUint32(0, 0x06064b50, true);
+  end64.setUint32(32, 1, true); // number of entries; they start at offset 0
+  locator.setUint32(0, 0x07064b50, true);
+  locator.setUint32(8, entry.byteLength, true); // offset of end64
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, 0xffff, true);
+  end.setUint16(10, 0xffff, true);
+  end.setUint32(16, 0xffffffff, true);
+  return concat(...[entry, end64, locator, end].map((v) => new Uint8Array(v.buffer)));
+}
+
 const realFetch = globalThis.fetch;
 const download = vi.fn<typeof fetch>();
 
@@ -165,6 +187,23 @@ describe("archive", () => {
     const archive = conda(frame(concat(PATHS_MEMBER, TAR_END)));
     await expect(list(archive.subarray(0, archive.length - 30))).rejects.toThrow("invalid zip data");
   });
+
+  it("rejects a ZIP64 entry without its extra field instead of looping", async () => {
+    const archive = zip64WithoutExtraField();
+    // In a process of its own first: a synchronous endless loop would block the
+    // test runner's time limit as well.
+    const script = `
+      import { unzipSync } from "fflate";
+      try { unzipSync(Uint8Array.from([${archive.join()}])); } catch (e) { console.log(e.message); }`;
+    const run = spawnSync("node", ["--input-type=module", "-e", script], {
+      encoding: "utf8",
+      timeout: 5000,
+      killSignal: "SIGKILL",
+    });
+    expect(run).toMatchObject({ signal: null, stdout: "invalid zip data\n" });
+
+    await expect(list(archive)).rejects.toThrow("invalid zip data");
+  }, 10_000);
 
   it("tells an HTTP error from a blocked request", async () => {
     download.mockResolvedValue(new Response(null, { status: 404 }));
