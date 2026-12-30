@@ -340,6 +340,8 @@ async def delete_channel(
     # The write lock lets an upload that is being published finish, so the
     # wipe finds what it stored; a later one sees that the channel is gone.
     # Always taken before the prefix lock, never while holding it.
+    # The commit gives the connection back to the pool during the wait.
+    await session.commit()
     async with channel_write_lock(session, channel.id), storage_prefix_lock(session):
         await session.delete(channel)
         session.add(wipe)
@@ -1580,6 +1582,8 @@ async def delete_package(
     storage = get_storage()
     prefix = channel.storage_prefix.strip("/")
     key = f"{prefix}/{subdir}/{filename}"
+    # Gives the connection back to the pool during the wait.
+    await session.commit()
     async with channel_write_lock(session, channel.id):
         try:
             await require_channel(session, channel)
