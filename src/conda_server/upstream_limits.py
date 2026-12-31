@@ -15,7 +15,7 @@ import mmap
 import re
 import threading
 import zlib
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,7 +51,7 @@ INDEX_BYTES = 8 * _MIB
 SHARD_RECEIVED_BYTES = 8 * _MIB
 SHARD_BYTES = 24 * _MIB
 SHARD_RECORDS = 50_000
-RECORD_BYTES = 64 * _KIB
+RECORD_BYTES = 64 * _KIB  # for any string in a repodata.json too
 # repodata.json: 63 MB received, 488 MB unpacked, 850,000 entries. It has grown
 # by a quarter to a third every year.
 REPODATA_BYTES = 1 * _GIB
@@ -68,10 +68,14 @@ INDEX_CACHE_BYTES = 32 * _MIB
 
 # How much is unpacked, and passed on, at a time.
 CHUNK = 1 * _MIB
-# The body of a redirect is read this far, for as many seconds, so that the
-# connection can be used again. Beyond that the connection is closed.
-_REDIRECT_BYTES = 64 * _KIB
-_REDIRECT_SECONDS = 5.0
+# How much of a gzip transfer is passed to zlib at once, which copies what
+# follows a member, and after how many such steps other work gets its turn.
+_GZIP_STEP = 16 * _KIB
+_STEPS_AT_ONCE = 100
+# A body that isn't needed, such as a redirect's, is read this far and for so
+# many seconds. Beyond that the connection is closed.
+_DISCARDED_BYTES = 64 * _KIB
+_DISCARD_SECONDS = 5.0
 
 
 # Content codings of a transfer that is unpacked, and those that would have to
@@ -101,15 +105,25 @@ class UpstreamTooLarge(UpstreamAnswerRefused):
 
 
 @asynccontextmanager
-async def open_upstream(client: httpx.AsyncClient, url: str) -> AsyncIterator[httpx.Response]:
-    """GET ``url`` and yield the answer with its body unread: see ``read_body``.
+async def open_upstream(
+    client: httpx.AsyncClient | Callable[[httpx.URL], httpx.AsyncClient],
+    url: str,
+    method: str = "GET",
+) -> AsyncIterator[httpx.Response]:
+    """Request ``url`` and yield the answer with its body unread: see ``read_body``.
 
-    Follows redirects itself, as httpx would read their bodies whole.
+    Follows redirects itself, as httpx would read their bodies whole. A
+    function in place of ``client`` is asked for the client of each hop.
     """
-    request = client.build_request("GET", url, headers={"Accept-Encoding": "gzip"})
+    client_for = (lambda _: client) if isinstance(client, httpx.AsyncClient) else client
+    request = client_for(httpx.URL(url)).build_request(
+        method, url, headers={"Accept-Encoding": "gzip"}
+    )
     auth: Any = httpx.USE_CLIENT_DEFAULT
     for _ in range(MAX_REDIRECTS + 1):
-        response = await client.send(request, auth=auth, stream=True, follow_redirects=False)
+        response = await client_for(request.url).send(
+            request, auth=auth, stream=True, follow_redirects=False
+        )
         try:
             if response.next_request is None:
                 yield response
@@ -118,19 +132,20 @@ async def open_upstream(client: httpx.AsyncClient, url: str) -> AsyncIterator[ht
             # The Authorization header stays for the same host only, and
             # credentials in the redirect's URL are not used, as in httpx.
             auth = httpx.Auth()
-            await _finish_redirect(response)
+            await discard_body(response)
         finally:
             await response.aclose()
     raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
 
 
-async def _finish_redirect(response: httpx.Response) -> None:
+async def discard_body(response: httpx.Response) -> None:
+    """Read a short body that nobody needs, so that the connection can be used again."""
     received = 0
     with suppress(httpx.HTTPError, TimeoutError):
-        async with asyncio.timeout(_REDIRECT_SECONDS):
+        async with asyncio.timeout(_DISCARD_SECONDS):
             async for part in _raw(response):
                 received += len(part)
-                if received > _REDIRECT_BYTES:
+                if received > _DISCARDED_BYTES:
                     return
 
 
@@ -138,6 +153,59 @@ def _raw(response: httpx.Response) -> AsyncIterator[bytes]:
     """The body as it arrives, in parts of up to 64 KiB, not decoded."""
     assert isinstance(response.stream, httpx.AsyncByteStream)
     return aiter(response.stream)
+
+
+class _Gunzip:
+    """Unpacks a gzip transfer, which may consist of several members.
+
+    What follows the last member and doesn't start like another is ignored.
+    """
+
+    _MAGIC = b"\x1f\x8b"
+
+    def __init__(self) -> None:
+        # The member being unpacked, None between two and after the last one.
+        self._member: Any = self._new_member()
+        # The first byte of a member whose second one hasn't arrived.
+        self._start = b""
+        self._ended = False
+
+    @staticmethod
+    def _new_member() -> Any:
+        return zlib.decompressobj(wbits=zlib.MAX_WBITS | 16)
+
+    @property
+    def complete(self) -> bool:
+        """Whether the transfer may end here."""
+        return self._member is None and not self._start
+
+    def unpack(self, part: bytes, name: str) -> Iterator[bytes]:
+        """Yield what the next part unpacks to, up to ``CHUNK`` at a time. May be empty."""
+        part, self._start = self._start + part, b""
+        position = 0
+        while position < len(part) and not self._ended:
+            if self._member is None:
+                start = part[position : position + 2]
+                if start == self._MAGIC[:1]:
+                    self._start = start
+                    return
+                if start != self._MAGIC:
+                    self._ended = True
+                    return
+                self._member = self._new_member()
+            step = part[position : position + _GZIP_STEP]
+            try:
+                data = self._member.decompress(step, CHUNK)
+            except zlib.error as exc:
+                raise UpstreamAnswerRefused(
+                    f"the upstream's {name} is not valid gzip: {exc}"
+                ) from exc
+            if self._member.eof:
+                position += len(step) - len(self._member.unused_data)
+                self._member = None
+            else:
+                position += len(step) - len(self._member.unconsumed_tail)
+            yield data
 
 
 async def read_body(
@@ -161,7 +229,7 @@ async def read_body(
             f"the upstream's {name} is sent with content encoding "
             f"{', '.join(codings)[:100]!r}; only gzip, once, is supported"
         )
-    unzip = zlib.decompressobj(wbits=zlib.MAX_WBITS | 16) if codings else None
+    unzip = _Gunzip() if codings else None
 
     if received_limit is None:
         received_limit = limit
@@ -171,35 +239,27 @@ async def read_body(
     if announced.isdecimal() and int(announced[:20]) > allowed:
         raise UpstreamTooLarge(name, received_limit, "bytes")
 
-    received = unpacked = 0
+    received = unpacked = steps = 0
     piece = bytearray()
     async for part in _raw(response):
         received += len(part)
         if received > allowed:
             raise UpstreamTooLarge(name, received_limit, "bytes")
-        while part:
-            if unzip is None:
-                data, part = part, b""
-            elif unzip.eof:
-                break
-            else:
-                try:
-                    data = unzip.decompress(part, CHUNK)
-                except zlib.error as exc:
-                    raise UpstreamAnswerRefused(
-                        f"the upstream's {name} is not valid gzip: {exc}"
-                    ) from exc
-                part = unzip.unconsumed_tail
+        for data in unzip.unpack(part, name) if unzip else (part,):
             unpacked += len(data)
             if unpacked > limit:
                 raise UpstreamTooLarge(name, limit, "bytes unpacked" if unzip else "bytes")
             piece += data
+            steps += 1
             if len(piece) >= CHUNK:
                 yield bytes(piece)
                 piece.clear()
-                # One part can unpack to many pieces.
+                steps = _STEPS_AT_ONCE
+            if steps >= _STEPS_AT_ONCE:
+                # One part can unpack to many pieces, or hold many members.
+                steps = 0
                 await asyncio.sleep(0)
-    if unzip is not None and received and not unzip.eof:
+    if unzip is not None and received and not unzip.complete:
         raise UpstreamAnswerRefused(f"the upstream's {name} ends in the middle of its gzip data")
     if piece:
         yield bytes(piece)
@@ -402,16 +462,12 @@ class LimitedFile:
     def __init__(self, file: IO[bytes], name: str, limit: int, disk: Budget) -> None:
         self._file, self._name, self._limit, self._disk = file, name, limit, disk
         self.written = 0
-        # Every entry of a map or list is followed by a comma, but the last.
-        self.commas = 0
 
     def write(self, data: bytes) -> int:
         if self.written + len(data) > self._limit:
             raise UpstreamTooLarge(self._name, self._limit, "bytes unpacked")
         self._disk.take(len(data))
         self.written += len(data)
-        if self.commas <= _UNCOUNTED_ENTRIES:
-            self.commas += data.count(b",")
         return self._file.write(data)
 
 
@@ -430,14 +486,8 @@ async def download_repodata(
         async for part in read_body(response, name, REPODATA_BYTES):
             with malformed(name):
                 await asyncio.to_thread(unpack.write, part)
-    count = out.commas
-    if count > _UNCOUNTED_ENTRIES:
-        count = await asyncio.to_thread(_count_entries, path, name)
-    entries.take(count)
+    entries.take(await asyncio.to_thread(_count_entries, path, name))
 
-
-# Up to so many commas a file isn't counted: it has no more entries than that.
-_UNCOUNTED_ENTRIES = 500_000
 
 # How far one match goes, at most. ``re`` keeps the interpreter lock during a
 # match, so other threads, the event loop's included, wait for its end.
@@ -472,8 +522,11 @@ def _count_entries(path: Path, name: str) -> int:
     rattler keeps every file name in memory, whatever its record holds. Here a
     record of up to ``RECORD_BYTES`` counts as one entry. Anything larger is
     entered, and each string and bracket in it counts, as they do outside of
-    records.
+    records. A single string over ``RECORD_BYTES`` is refused: rattler keeps
+    one or two copies of those it uses, such as the base URL or a license.
     """
+    if not path.stat().st_size:
+        return 0  # can't be mapped
     count = depth = position = 0
     # The last string in the outermost map: the section, once inside one.
     section: str | None = None
@@ -491,6 +544,8 @@ def _count_entries(path: Path, name: str) -> int:
                 if token is None:
                     return count
                 start, position = token
+                if position - start > RECORD_BYTES:
+                    raise UpstreamTooLarge(name, RECORD_BYTES, "bytes for one string")
                 first = data[start]
                 if first in b"{[":
                     if depth == 1:
@@ -509,24 +564,31 @@ def _count_entries(path: Path, name: str) -> int:
 
 
 def _next_token(data: mmap.mmap, position: int) -> tuple[int, int] | None:
-    """Where the next string or bracket starts and ends, None if none is complete."""
+    """Where the next string or bracket starts and ends, None if none is complete.
+
+    A string over ``RECORD_BYTES`` isn't followed to its end.
+    """
     token = _TOKEN.match(data, position, position + _COUNT_STEP)
     if token is not None:
         return token.span(1)
     # It ends beyond the step, or the file does.
-    start = _end_of_run(_PLAIN, data, position)
+    start = _end_of_run(_PLAIN, data, position, len(data))
     if start == len(data):
         return None
     if data[start] != ord('"'):
         return start, start + 1
-    end = _end_of_run(_TEXT, data, start + 1)
-    # Other than at a quote, the file ends within the string.
-    return (start, end + 1) if data[end : end + 1] == b'"' else None
+    end = _end_of_run(_TEXT, data, start + 1, start + RECORD_BYTES)
+    if data[end : end + 1] == b'"':
+        return start, end + 1
+    # The string is too long, or the file ends within it.
+    return (start, end) if end - start > RECORD_BYTES else None
 
 
-def _end_of_run(pattern: re.Pattern[bytes], data: mmap.mmap, position: int) -> int:
-    """Where the text that ``pattern`` matches ends, found step by step."""
-    while match := pattern.match(data, position, position + _COUNT_STEP):
+def _end_of_run(pattern: re.Pattern[bytes], data: mmap.mmap, position: int, enough: int) -> int:
+    """Where the text that ``pattern`` matches ends, or a place beyond ``enough``."""
+    while position <= enough:
+        match = pattern.match(data, position, position + _COUNT_STEP)
+        assert match is not None  # matches nothing, too
         if match.end() == position:
             break
         position = match.end()

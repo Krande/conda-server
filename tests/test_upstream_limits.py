@@ -11,6 +11,7 @@ import json
 import re
 import tracemalloc
 import zlib
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,7 +22,7 @@ import pytest_asyncio
 import zstandard
 from sqlalchemy import func, select
 
-from conda_server import import_job, mirror, upstream_client
+from conda_server import import_job, mirror, upstream_client, versions
 from conda_server import upstream_limits as limits
 from conda_server.api import upstream as upstream_api
 from conda_server.config import get_settings
@@ -366,6 +367,14 @@ def test_overlong_version_sorts_below_all_others():
     assert compare_versions("9" * 300, "0.1") == -1
 
 
+def test_overlong_versions_are_not_cached():
+    compare_versions("0.1", "0.2")
+    before = versions._parse.cache_info().currsize
+    for i in range(10):
+        assert compare_versions(f"{i}" * 300, "0.1") == -1
+    assert versions._parse.cache_info().currsize == before
+
+
 # --- the cache of indexes --------------------------------------------------
 
 
@@ -413,7 +422,6 @@ async def test_repodata_over_its_limit(signed_in, upstream, monkeypatch, tmp_pat
 
 async def test_entries_in_repodata(signed_in, upstream, monkeypatch):
     path = _serve_repodata(upstream, _repodata(count=300))
-    monkeypatch.setattr(limits, "_UNCOUNTED_ENTRIES", 10)
     monkeypatch.setattr(limits, "RECORD_BYTES", 1000)
     monkeypatch.setattr(limits, "REPODATA_ENTRIES", 200)
     _refused(await _preview(signed_in), path[1:], "200 entries")
@@ -424,15 +432,60 @@ async def test_entries_in_repodata(signed_in, upstream, monkeypatch):
 @pytest.mark.parametrize(
     ("limit", "unit"), [("PREVIEW_DISK_BYTES", "bytes on disk"), ("PREVIEW_ENTRIES", "entries")]
 )
-async def test_repodata_of_a_preview_together(signed_in, upstream, monkeypatch, limit, unit):
+async def test_repodata_of_a_preview_together(
+    signed_in, upstream, monkeypatch, tmp_path, limit, unit
+):
     data = _repodata(count=5)
     _serve_repodata(upstream, data)
     upstream.files["/noarch/repodata.json"] = data
-    needed = 2 * (len(data) if unit == "bytes on disk" else data.count(b","))
+    path = tmp_path / "repodata.json"
+    path.write_bytes(data)
+    needed = 2 * (len(data) if unit == "bytes on disk" else limits._count_entries(path, "x"))
     monkeypatch.setattr(limits, limit, needed)
     assert (await _preview(signed_in)).status_code == 200
     monkeypatch.setattr(limits, limit, needed - 1)
     _refused(await _preview(signed_in), "one preview", unit)
+
+
+LONG = "x" * 100 * KIB
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"info": {"base_url": LONG}},
+        {"info": {"base_url": "\n" * 50 * KIB}},
+        {"packages.conda": {"demo-1.0-0.conda": _record(license=LONG)}},
+        {"packages.conda": {"demo-1.0-0.conda": _record(depends=[LONG])}},
+        {"packages.conda": {f"demo-1.0-{LONG}.conda": _record()}},
+        {"removed": [f"demo-1.0-{LONG}.conda"]},
+    ],
+    ids=["base_url", "escapes", "license", "depends", "file name", "removed"],
+)
+async def test_long_string_in_repodata(signed_in, upstream, data):
+    """Refused in a file with few entries too."""
+    ordinary = json.loads(_repodata())
+    path = _serve_repodata(upstream, json.dumps(ordinary | data).encode())
+    _refused(await _preview(signed_in), path[1:], 64 * KIB, "one string")
+
+
+async def test_long_string_in_repodata_that_is_cut_off(signed_in, upstream):
+    path = _serve_repodata(upstream, b'{"info": {"base_url": "' + LONG.encode())
+    _refused(await _preview(signed_in), path[1:], 64 * KIB, "one string")
+
+
+async def test_small_repodata_with_info(signed_in, upstream):
+    info = {"subdir": "linux-64", "base_url": "https://files.example/" + "x" * 1000}
+    data = json.loads(_repodata()) | {"info": info, "removed": ["old-1.0-0.conda"]}
+    _serve_repodata(upstream, json.dumps(data).encode())
+    resp = await _preview(signed_in)
+    assert resp.status_code == 200, resp.text
+    assert [p["filename"] for p in resp.json()["direct_requested"]] == ["demo-1.0-0.conda"]
+
+
+async def test_empty_repodata_is_no_channel(signed_in, upstream):
+    _serve_repodata(upstream, b"", compressed=False)
+    assert (await _preview(signed_in)).status_code == 422
 
 
 async def test_shards_of_a_preview_together(signed_in, upstream, monkeypatch):
@@ -499,13 +552,14 @@ STEPPED = {
 }
 
 
-@pytest.mark.parametrize("record_bytes", [0, 64 * KIB])
+@pytest.mark.parametrize("by_record", [False, True])
 @pytest.mark.parametrize(("text", "names"), STEPPED.values(), ids=STEPPED)
-def test_counting_in_steps(tmp_path, monkeypatch, text, names, record_bytes):
+def test_counting_in_steps(tmp_path, monkeypatch, text, names, by_record):
     json.loads(text)
     path = tmp_path / "repodata.json"
     path.write_text(text)
-    monkeypatch.setattr(limits, "RECORD_BYTES", record_bytes)
+    if not by_record:
+        monkeypatch.setattr(limits, "_RECORD", re.compile(rb"(?!)"))
     monkeypatch.setattr(limits, "_COUNT_STEP", 10 * len(text))
     at_once = limits._count_entries(path, "repodata.json")
     assert at_once >= names
@@ -552,7 +606,8 @@ def test_each_match_ends_after_a_step(tmp_path, monkeypatch):
     path = tmp_path / "repodata.json"
     for run in ("1," * MIB + "1", " " * MIB, '"' + "a," * MIB + '"', '"' + "\\n" * MIB + '"'):
         path.write_text('{"packages": [' + run + "]}")
-        limits._count_entries(path, "repodata.json")
+        with suppress(limits.UpstreamTooLarge):  # a string so long is refused
+            limits._count_entries(path, "repodata.json")
     assert max(spans) <= 64 * KIB
 
 
@@ -726,6 +781,79 @@ async def test_incomplete_gzip_is_not_stored(signed_in, upstream, tmp_path):
     assert _stored(tmp_path) == []
 
 
+class Parts(httpx.AsyncByteStream):
+    def __init__(self, parts: list[bytes]) -> None:
+        self._parts = parts
+
+    async def __aiter__(self):
+        for part in self._parts:
+            yield part
+
+
+async def _unzipped(parts: list[bytes], limit: int = MIB) -> bytes:
+    response = httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=Parts(parts))
+    return b"".join([piece async for piece in limits.read_body(response, "file", limit)])
+
+
+def _in_parts(body: bytes) -> list[list[bytes]]:
+    """``body`` in parts of each size, and in two parts divided at each position."""
+    sizes = [[body[i : i + n] for i in range(0, len(body), n)] for n in range(1, len(body) + 1)]
+    return sizes + [[body[:i], body[i:]] for i in range(1, len(body))]
+
+
+@pytest.mark.parametrize("contents", [(b"first", b"second"), (b"one", b"", b"three")])
+@pytest.mark.parametrize(
+    "rest",
+    [b"", bytes(5), b"\n", bytes(5) + gzip.compress(b"no member")],
+    ids=["nothing", "zeros", "newline", "zeros and more"],
+)
+async def test_gzip_of_several_members(contents, rest):
+    """What follows the last member, and doesn't start like one, is ignored."""
+    body = b"".join(gzip.compress(content) for content in contents) + rest
+    for parts in _in_parts(body):
+        assert await _unzipped(parts) == b"".join(contents), [len(part) for part in parts]
+
+
+async def test_gzip_with_its_last_member_cut_off():
+    first, last = gzip.compress(b"first"), gzip.compress(b"last")
+    for size in range(1, len(last)):
+        for parts in ([first + last[:size]], [first, last[:size]]):
+            with pytest.raises(limits.UpstreamAnswerRefused, match="in the middle"):
+                await _unzipped(parts)
+
+
+async def test_limit_is_for_all_gzip_members_together():
+    member = gzip.compress(bytes(1000))
+    assert await _unzipped([member * 2], limit=2000) == bytes(2000)
+    with pytest.raises(limits.UpstreamTooLarge, match="1999 bytes unpacked"):
+        await _unzipped([member, member], limit=1999)
+
+
+async def test_other_work_goes_on_during_many_gzip_members():
+    turns = 0
+
+    async def _count_turns() -> None:
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    counting = asyncio.create_task(_count_turns())
+    members = [gzip.compress(b""), gzip.compress(b"a")] * 5000
+    assert await _unzipped([b"".join(members)]) == b"a" * 5000
+    counting.cancel()
+    assert turns >= 50
+
+
+async def test_mirrored_file_of_several_gzip_members(signed_in, upstream, tmp_path):
+    await _add_mirror()
+    contents = [bytes([i]) * MIB for i in range(3)]
+    upstream.files[ARCHIVE] = b"".join(gzip.compress(content) for content in contents)
+    upstream.headers[ARCHIVE] = {"Content-Encoding": "gzip"}
+    assert (await signed_in.get(f"/mirrored{ARCHIVE}")).content == b"".join(contents)
+    assert (tmp_path / "objects/mirrored" / ARCHIVE[1:]).read_bytes() == b"".join(contents)
+
+
 # --- redirects and errors --------------------------------------------------
 
 
@@ -772,16 +900,17 @@ async def test_credentials_stay_with_the_host_they_are_for(signed_in, upstream):
     assert sent == [True, True, False, False]
 
 
-async def test_both_clients_have_the_same_limits():
+async def test_all_clients_have_the_same_limits():
     mirror.set_http_client(None)
     upstream_client.set_upstream_client(None)
-    clients = [mirror._get_client(), upstream_client.get_upstream_client()]
+    checked = [mirror._get_redirect_client(), upstream_client.get_upstream_client()]
+    clients = [mirror._get_client(), *checked]
     try:
-        assert clients[0] is not clients[1]
         for client in clients:
             assert client.timeout == limits.TIMEOUT
             assert client.max_redirects == limits.MAX_REDIRECTS
-        pools = [clients[0]._transport._pool, clients[1]._transport._direct._pool]
+        pools = [clients[0]._transport._pool, *(c._transport._direct._pool for c in checked)]
+        assert len({id(pool) for pool in pools}) == 3
         for pool in pools:
             assert pool._max_connections == limits.CONNECTIONS.max_connections
             assert pool._max_keepalive_connections == limits.CONNECTIONS.max_keepalive_connections

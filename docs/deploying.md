@@ -69,7 +69,7 @@ All settings accept nested env vars with the `CONDA_SERVER_` prefix and
 | `CONDA_SERVER_AUTH__OIDC__TRUST_UNVERIFIED_EMAIL` | `false` | Promote listed emails without the `email_verified` claim. Only for an issuer where people can't set their own address. |
 | `CONDA_SERVER_UPLOAD__MAX_FILE_BYTES` | `1 GiB` | Per-file cap on admin uploads. Decides how much [temporary disk space](#temporary-disk-space) is needed. |
 | `CONDA_SERVER_UPLOAD__MAX_TOTAL_BYTES` | `4 GiB` | Per-request cap across all files. A larger request gets a 413, before its body is read if it declares its length. |
-| `CONDA_SERVER_UPSTREAM__ALLOWED_INTERNAL` | `[]` | JSON list of internal hosts and networks users may browse and import from. See [Upstream addresses](#upstream-addresses). |
+| `CONDA_SERVER_UPSTREAM__ALLOWED_INTERNAL` | `[]` | JSON list of internal hosts and networks users may browse and import from, and mirrors may redirect to. See [Upstream addresses](#upstream-addresses). |
 | `CONDA_SERVER_MIRROR__MAX_FILE_BYTES` | `5 GiB` | Cap on one file a mirror channel fetches, repodata or package, uncompressed if the upstream compresses the transfer. A larger one is refused with 502; repodata already cached is served on, however old. |
 | `CONDA_SERVER_LOGGING__FORMAT` | `json` | `json` or `console`. |
 | `CONDA_SERVER_LOGGING__LEVEL` | `INFO` | Lowest level written, for uvicorn's access log and the other libraries too. The server logs to stdout, CLI commands to stderr. |
@@ -373,8 +373,13 @@ file's error. A transfer may be compressed with gzip. One in deflate, br
 or zstd is refused; any other `Content-Encoding` is ignored, and the bytes are
 taken as they come.
 
-Mirror channels are not affected: only admins set a mirror's URL, and it
-may point to an internal address without being listed.
+**Mirror channels:** the host in a mirror's URL needs no entry, even if it is
+internal, as only admins can enter it. It may also redirect to itself (another
+path, port or scheme). When a redirect leads to **another** host, the rules
+above apply to that one, on every hop: if it is internal, list it. Otherwise
+the client gets a 502, or the cached repodata if there is any, nothing is
+stored, and the log has a `mirror.redirect_refused` warning that names the
+host.
 
 **With an outgoing proxy** (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`), the
 proxy resolves the name and makes the connection, so the server can't check
@@ -382,7 +387,16 @@ the address. A request that would go through the proxy is therefore refused
 unless its **host name is listed**, public hosts included. List the ones
 your users import from, such as `conda.anaconda.org`, and any host they
 redirect to. Hosts exempted by `NO_PROXY` are connected to directly and
-checked as above. Mirror channels use the proxy without this restriction.
+checked as above. A mirror's own host uses the proxy without being listed;
+another host that it redirects to has to be listed, public ones included.
+
+**When upgrading** from a version without the check of a mirror's redirects,
+add to the list before you upgrade:
+
+- each internal host, or its network, that a mirror redirects to and that
+  isn't the mirror's own host;
+- behind an outgoing proxy, the name of each host that a mirror redirects to
+  and that isn't its own, such as the file host or CDN of a public channel.
 
 ## NetworkPolicy pitfalls (k8s)
 

@@ -57,7 +57,8 @@ app:
   # Internal hosts and networks (CIDR) users may browse and import from,
   # e.g. ["conda.internal.example", "10.20.0.0/16"]. Public addresses need
   # no entry, except behind an outgoing proxy; see "Upstream addresses" in
-  # docs/deploying.md. Mirror channels are not affected.
+  # docs/deploying.md. A mirror channel's own host needs no entry; another
+  # host that it redirects to is checked the same way.
   upstreamAllowedInternal: []
 
   # "json" for log-aggregator-friendly output, "console" for human dev.

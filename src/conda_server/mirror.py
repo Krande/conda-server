@@ -6,9 +6,13 @@ a file never changes under its name, for good or for the channel's
 ``mirror_retention_days`` (see ``conda_server.mirror_retention``). Repodata artifacts are cached for
 ``channel.mirror_cache_seconds`` seconds.
 
-HTTP fetches use a module-level ``httpx.AsyncClient`` so connection pooling
-is shared across requests. The client is overridable via ``set_http_client``
-for tests.
+Whatever address the mirror's own host has is accepted, since an admin
+entered it. When a redirect leaves that host, the next one has to pass the
+checks of ``conda_server.upstream_client``. Both cases have a module-level
+``httpx.AsyncClient``, shared across requests. They are separate because the
+checks run while connecting: an open connection that skipped them must not
+serve a request that needs them. ``set_http_client`` overrides the client for
+the own hosts, for tests.
 
 Concurrent requests for the same missing or expired object share one fetch
 (see ``_share_fetch``). That holds within a process: several processes may
@@ -18,8 +22,10 @@ each fetch the object once.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 import httpx
@@ -34,11 +40,13 @@ from conda_server.metrics import (
 )
 from conda_server.models import Channel
 from conda_server.storage import ObjectMeta, ObstoreStorage, Storage
+from conda_server.upstream_client import UpstreamNotAllowed, new_checked_client
 from conda_server.upstream_limits import (
     CONNECTIONS,
     MAX_REDIRECTS,
     TIMEOUT,
     UpstreamAnswerRefused,
+    discard_body,
     open_upstream,
     read_body,
 )
@@ -80,7 +88,9 @@ class _Fetch:
 _FetchId = tuple[int, str, str]
 _fetches: dict[_FetchId, _Fetch] = {}
 
+# For the mirrors' own hosts, and for the other hosts they redirect to.
 _client: httpx.AsyncClient | None = None
+_redirect_client: httpx.AsyncClient | None = None
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -95,23 +105,35 @@ def _get_client() -> httpx.AsyncClient:
     return _client
 
 
+def _get_redirect_client() -> httpx.AsyncClient:
+    global _redirect_client
+    if _redirect_client is None:
+        _redirect_client = new_checked_client()
+    return _redirect_client
+
+
 def set_http_client(client: httpx.AsyncClient | None) -> None:
-    """Override the module-level client. Tests inject an httpx.MockTransport here."""
+    """Override the client for the mirrors' own hosts. Tests inject an httpx.MockTransport here.
+
+    A redirect to another host is still checked, and leaves through the real client.
+    """
     global _client
     _client = client
 
 
 async def shutdown() -> None:
-    """Stop the fetches still in progress and close the client."""
-    global _client
+    """Stop the fetches still in progress and close the clients."""
+    global _client, _redirect_client
     tasks = [fetch.task for fetch in _fetches.values()]
     for task in tasks:
         task.cancel()
     if tasks:
         await asyncio.wait(tasks, timeout=_SHUTDOWN_GRACE)
-    if _client is not None:
-        await _client.aclose()
-        _client = None
+    clients = (_client, _redirect_client)
+    _client = _redirect_client = None
+    for client in clients:
+        if client is not None:
+            await client.aclose()
 
 
 async def _share_fetch(
@@ -164,14 +186,46 @@ def _mirror_url(channel: Channel, subdir: str, filename: str) -> str | None:
     return f"{channel.mirror_url.rstrip('/')}/{subdir}/{filename}"
 
 
+def _host_of(url: httpx.URL) -> str:
+    """The URL's host in one spelling; httpx has lowercased and IDNA-encoded it."""
+    host = url.raw_host.decode("ascii").rstrip(".")
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return host
+
+
+@asynccontextmanager
+async def _open_mirror(method: str, url: str) -> AsyncIterator[httpx.Response]:
+    """Request a mirror's URL and follow its redirects. The body is left to be read.
+
+    The host of ``url`` is the mirror's own, whatever the port or scheme. Each
+    hop to another host goes through the checked client. A refusal is the
+    upstream's trouble, so it raises ``UpstreamUnavailable``.
+    """
+    own_host = _host_of(httpx.URL(url))
+
+    def client_for(hop: httpx.URL) -> httpx.AsyncClient:
+        return _get_client() if _host_of(hop) == own_host else _get_redirect_client()
+
+    try:
+        async with open_upstream(client_for, url, method) as response:
+            yield response
+    except UpstreamNotAllowed as exc:
+        # The message names the host and the setting that would allow it.
+        log.warning("mirror.redirect_refused", url=url, error=str(exc))
+        raise UpstreamUnavailable(url) from exc
+
+
 async def head_upstream(url: str) -> httpx.Response | None:
-    """Send a HEAD to an upstream URL using the shared httpx client.
+    """Send a HEAD to a mirror's URL.
 
     Returns the response when the file is there, None when the upstream
     doesn't have it. Raises ``UpstreamUnavailable`` when it can't be told.
     """
     try:
-        response = await _get_client().head(url, follow_redirects=True)
+        async with _open_mirror("HEAD", url) as response:
+            await discard_body(response)  # empty, but unread it would cost the connection
     except httpx.HTTPError as exc:
         log.warning("mirror.head_error", url=url, error=str(exc))
         raise UpstreamUnavailable(url) from exc
@@ -212,20 +266,19 @@ async def _stream_upstream_to_storage(
 
     Returns the number of bytes written, or None when the upstream doesn't
     have the file (404 or 410). Raises ``UpstreamUnavailable`` on any other
-    status than 200 and on a transport error, and ``UpstreamAnswerRefused`` for
-    an answer that ``read_body`` doesn't take, such as one over
-    ``mirror.max_file_bytes``. Both are the upstream's trouble: logged, not
-    reported. Any other exception is a failure to store the file, and is
-    reported.
+    status than 200, on a transport error and on a refused redirect, and
+    ``UpstreamAnswerRefused`` for an answer that ``read_body`` doesn't take,
+    such as one over ``mirror.max_file_bytes``. All of these are the upstream's
+    trouble: logged, not reported. Any other exception is a failure to store
+    the file, and is reported.
 
     Memory usage is bounded to a few ``upstream_limits.CHUNK`` per in-flight
     request, whatever the size of the file.
     """
-    client = _get_client()
     limit = get_settings().mirror.max_file_bytes
     content_type, content_disposition = _upstream_headers_for(filename)
     try:
-        async with open_upstream(client, url) as response:
+        async with _open_mirror("GET", url) as response:
             if response.status_code in _MISSING:
                 return None
             if response.status_code != 200:

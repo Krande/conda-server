@@ -35,20 +35,18 @@ class _Artifact(Protocol):
     subdir: str
 
 
-# The database holds versions of up to 64 characters. An upstream may send any
-# length, and the cache would keep it.
+# Longer strings count as unparseable, without a place in the cache. The
+# database holds up to 64 characters, but an upstream may send any length.
 _MAX_LENGTH = 256
 
 
 @functools.lru_cache(maxsize=8192)
 def _parse(raw: str) -> rattler.Version | None:
-    """Parsed version, or None when it is too long or rattler rejects it.
+    """Parsed version, or None when rattler rejects the string.
 
     Cached because a channel page re-compares the same few hundred
     strings O(n log n) times, and parsing is the expensive half.
     """
-    if len(raw) > _MAX_LENGTH:
-        return None
     try:
         return rattler.Version(raw)
     except Exception:
@@ -67,8 +65,8 @@ def compare_versions(a: str, b: str) -> int:
     always a deterministic total order — a malformed row in the DB
     degrades one row's placement instead of raising mid-request.
     """
-    parsed_a = _parse(a)
-    parsed_b = _parse(b)
+    parsed_a = _parse(a) if len(a) <= _MAX_LENGTH else None
+    parsed_b = _parse(b) if len(b) <= _MAX_LENGTH else None
     if parsed_a is None or parsed_b is None:
         if parsed_a is None and parsed_b is None:
             return (a > b) - (a < b)
