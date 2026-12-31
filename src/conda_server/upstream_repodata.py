@@ -2,7 +2,8 @@
 
 Given a channel URL, rattler fetches repodata with an HTTP client of its own,
 which accepts no address check. This source fetches it through
-``conda_server.upstream_client`` instead and hands rattler the records.
+``conda_server.upstream_client`` instead, within the limits of
+``conda_server.upstream_limits``, and hands rattler the records.
 """
 
 from __future__ import annotations
@@ -17,10 +18,9 @@ from typing import Any
 from urllib.parse import urljoin
 
 import httpx
-import msgpack
 import rattler
-import zstandard
 
+from conda_server import upstream_limits as limits
 from conda_server.upstream_client import UpstreamNotAllowed, get_upstream_client
 
 _CONCURRENT_SHARDS = 16
@@ -36,10 +36,6 @@ class _Shards:
     hashes: dict[bytes, bytes]
 
 
-def _decode(blob: bytes) -> Any:
-    return msgpack.unpackb(zstandard.ZstdDecompressor().decompressobj().decompress(blob), raw=True)
-
-
 def _to_json(value: Any, field: str = "") -> Any:
     """msgpack's raw values as JSON ones."""
     if isinstance(value, dict):
@@ -51,6 +47,22 @@ def _to_json(value: Any, field: str = "") -> Any:
             return value.hex()
         return value.decode("utf-8", errors="replace")
     return value
+
+
+def _write_repodata(out: limits.LimitedFile, subdir: str, shard: bytes, what: str) -> None:
+    """Write a shard as a ``repodata.json``, one record at a time."""
+    out.write(f'{{"info": {json.dumps({"subdir": subdir})}'.encode())
+    current = None
+    for section, filename, packed in limits.read_shard(shard, what):
+        if section != current:
+            out.write(f'{"}" if current else ""}, "{section}": {{'.encode())
+        with limits.malformed(what):
+            entry = f"{json.dumps(_to_json(filename))}: " + json.dumps(
+                _to_json(limits.unpack_record(packed, what))
+            )
+        out.write(f"{', ' if section == current else ''}{entry}".encode())
+        current = section
+    out.write(b"}}" if current else b"}")
 
 
 class UpstreamRepodata:
@@ -69,9 +81,16 @@ class UpstreamRepodata:
         self._index_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._shard_slots = asyncio.Semaphore(_CONCURRENT_SHARDS)
         self._records: dict[tuple[str, str], list[rattler.RepoDataRecord]] = {}
+        self._disk = limits.Budget(
+            "repodata for one preview", limits.PREVIEW_DISK_BYTES, "bytes on disk"
+        )
+        self._entries = limits.Budget("repodata for one preview", limits.PREVIEW_ENTRIES, "entries")
+        self._shard_bytes = limits.Budget(
+            "shards for one preview", limits.PREVIEW_SHARDS_BYTES, "bytes in all"
+        )
         # rattler turns an exception raised here into text, so the caller
-        # looks here to tell a refused address from a failed solve.
-        self.refused: UpstreamNotAllowed | None = None
+        # looks here to tell a refused address or answer from a failed solve.
+        self.refused: UpstreamNotAllowed | limits.UpstreamAnswerRefused | None = None
 
     def __enter__(self) -> UpstreamRepodata:
         return self
@@ -90,10 +109,12 @@ class UpstreamRepodata:
         self, platform: rattler.Platform, name: rattler.PackageName
     ) -> list[rattler.RepoDataRecord]:
         key = (str(platform), name.normalized)
+        if self.refused is not None:
+            raise self.refused
         if key not in self._records:
             try:
                 self._records[key] = await self._fetch_records(key[0], name)
-            except UpstreamNotAllowed as exc:
+            except (UpstreamNotAllowed, limits.UpstreamAnswerRefused) as exc:
                 self.refused = exc
                 raise
         return self._records[key]
@@ -113,50 +134,65 @@ class UpstreamRepodata:
         if digest is None:
             return []
         async with self._shard_slots:
-            url = urljoin(index.base_url, f"{digest.hex()}.msgpack.zst")
-            resp = await get_upstream_client().get(url)
-            resp.raise_for_status()
-            return await asyncio.to_thread(self._parse_shard, subdir, name, resp.content)
+            filename = f"{digest.hex()}.msgpack.zst"
+            what = f"{subdir}/{filename}"
+            shard = await limits.fetch_msgpack_zst(
+                get_upstream_client(),
+                urljoin(index.base_url, filename),
+                what,
+                received_limit=limits.SHARD_RECEIVED_BYTES,
+                limit=limits.SHARD_BYTES,
+            )
+            if shard.status >= 400:
+                raise RuntimeError(f"upstream returned {shard.status} for {what}")
+            self._shard_bytes.take(max(shard.received, len(shard.content)))
+            return await asyncio.to_thread(self._parse_shard, subdir, name, shard.content, what)
 
     def _parse_shard(
-        self, subdir: str, name: rattler.PackageName, blob: bytes
+        self, subdir: str, name: rattler.PackageName, shard: bytes, what: str
     ) -> list[rattler.RepoDataRecord]:
-        shard = _to_json(_decode(blob))
-        repodata = {k: shard.get(k) or {} for k in ("packages", "packages.conda")}
         # rattler parses records from a repodata file only.
         with tempfile.TemporaryDirectory(dir=self._tmp.name) as tmp:
             path = Path(tmp) / "repodata.json"
-            path.write_text(json.dumps({"info": {"subdir": subdir}, **repodata}))
+            with path.open("wb") as file:
+                out = limits.LimitedFile(file, what, limits.REPODATA_BYTES, self._disk)
+                _write_repodata(out, subdir, shard, what)
             with rattler.SparseRepoData(self._channel, subdir, path) as sparse:
-                return sparse.load_records(name)
+                records = sparse.load_records(name)
+        self._disk.give_back(out.written)
+        return records
 
     async def _fetch_index(self, subdir: str) -> _Shards | rattler.SparseRepoData | None:
         base = f"{self._url}/{subdir}/"
         url = f"{base}repodata_shards.msgpack.zst"
-        resp = await get_upstream_client().get(url)
-        if resp.status_code < 400:
-            index = _decode(resp.content)
-            shards_base = index[b"info"].get(b"shards_base_url") or b""
+        what = f"{subdir}/repodata_shards.msgpack.zst"
+        fetched = await limits.fetch_msgpack_zst(
+            get_upstream_client(),
+            url,
+            what,
+            received_limit=limits.INDEX_BYTES,
+            limit=limits.INDEX_BYTES,
+        )
+        if fetched.status < 400:
+            index = await asyncio.to_thread(limits.read_shards_index, fetched.content, what)
+            shards_base = index.shards_base_url or b""
             shards_url = urljoin(url, shards_base.decode())
-            return _Shards(shards_url.rstrip("/") + "/" if shards_base else base, index[b"shards"])
+            return _Shards(shards_url.rstrip("/") + "/" if shards_base else base, index.shards)
 
         path = Path(self._tmp.name) / f"{subdir}.json"
         for filename in ("repodata.json.zst", "repodata.json"):
-            if await self._download(base + filename, path):
+            if await self._download(base + filename, f"{subdir}/{filename}", path):
                 return await asyncio.to_thread(rattler.SparseRepoData, self._channel, subdir, path)
         if subdir == "noarch":
             # Every channel has this one, so the URL isn't a channel's.
             raise RuntimeError(f"no repodata at {self._url}")
         return None
 
-    async def _download(self, url: str, path: Path) -> bool:
+    async def _download(self, url: str, what: str, path: Path) -> bool:
         """Stream ``url`` to ``path``, unpacked. False when it doesn't exist."""
-        unpack = zstandard.ZstdDecompressor().decompressobj() if url.endswith(".zst") else None
-        async with get_upstream_client().stream("GET", url) as resp:
+        async with limits.open_upstream(get_upstream_client(), url) as resp:
             if resp.status_code in (httpx.codes.FORBIDDEN, httpx.codes.NOT_FOUND):
                 return False
             resp.raise_for_status()
-            with path.open("wb") as f:
-                async for chunk in resp.aiter_bytes(1024 * 1024):
-                    f.write(unpack.decompress(chunk) if unpack else chunk)
+            await limits.download_repodata(resp, what, path, self._disk, self._entries)
         return True

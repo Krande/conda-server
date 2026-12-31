@@ -36,6 +36,7 @@ from conda_server.publish import (
 )
 from conda_server.storage import get_storage
 from conda_server.upstream_client import get_upstream_client
+from conda_server.upstream_limits import open_upstream, read_body
 
 log = get_logger(__name__)
 
@@ -259,18 +260,14 @@ async def _import_one_package(
     try:
         spooled = 0
         try:
-            async with client.stream("GET", upstream_object_url) as resp:
+            async with open_upstream(client, upstream_object_url) as resp:
                 if resp.status_code == 404:
                     raise ValueError("upstream returned 404")
                 if resp.status_code >= 400:
                     raise ValueError(f"upstream returned {resp.status_code}")
                 with os.fdopen(fd, "wb") as tmp:
-                    async for chunk in resp.aiter_bytes(UPLOAD_CHUNK):
+                    async for chunk in read_body(resp, filename, max_file_bytes):
                         spooled += len(chunk)
-                        if spooled > max_file_bytes:
-                            raise ValueError(
-                                f"file exceeds {max_file_bytes // (1024 * 1024)} MiB limit"
-                            )
                         if spooled > max_total_bytes:
                             raise ValueError("request exceeds aggregate upload limit")
                         tmp.write(chunk)

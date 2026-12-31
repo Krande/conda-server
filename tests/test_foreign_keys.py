@@ -12,6 +12,7 @@ import logging
 import sqlite3
 from types import SimpleNamespace
 
+import httpx
 import pytest
 import pytest_asyncio
 from alembic import command
@@ -245,15 +246,11 @@ class _DuringUpload:
         return written
 
 
-class _Upstream:
-    """Any file, as one chunk."""
-
-    @contextlib.asynccontextmanager
-    async def stream(self, method, url):
-        async def _chunks(_size):
-            yield b"archive"
-
-        yield SimpleNamespace(status_code=200, aiter_bytes=_chunks)
+def _upstream() -> httpx.AsyncClient:
+    """Has any file."""
+    return httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"archive"))
+    )
 
 
 async def _import_while(seeded, local_storage, monkeypatch, action) -> None:
@@ -271,7 +268,7 @@ async def _import_while(seeded, local_storage, monkeypatch, action) -> None:
 
     monkeypatch.setattr(import_job.rattler.IndexJson, "from_package_archive", _index)
     monkeypatch.setattr(import_job, "_IMPORT_CONCURRENCY", 1)
-    monkeypatch.setattr(import_job, "get_upstream_client", _Upstream)
+    monkeypatch.setattr(import_job, "get_upstream_client", _upstream)
     storage_module.set_storage(_DuringUpload(local_storage, action))
     suffixes = ("conda", "tar.bz2")
     await import_job._run_import_job(

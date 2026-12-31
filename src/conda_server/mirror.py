@@ -41,6 +41,15 @@ from conda_server.metrics import (
 from conda_server.models import Channel
 from conda_server.storage import ObjectMeta, ObstoreStorage, Storage
 from conda_server.upstream_client import UpstreamNotAllowed, new_checked_client
+from conda_server.upstream_limits import (
+    CONNECTIONS,
+    MAX_REDIRECTS,
+    TIMEOUT,
+    UpstreamAnswerRefused,
+    discard_body,
+    open_upstream,
+    read_body,
+)
 
 
 class UpstreamUnavailable(Exception):
@@ -51,15 +60,6 @@ class UpstreamUnavailable(Exception):
     """
 
 
-class UpstreamTooLarge(Exception):
-    """The upstream's file exceeds ``mirror.max_file_bytes``. Answered with 502."""
-
-    def __init__(self, limit: int) -> None:
-        super().__init__(
-            f"the upstream's file is larger than the {limit} bytes this server mirrors at most"
-        )
-
-
 def _package_kind(filename: str) -> str:
     """Classify a package-path filename for metric labels."""
     if filename.endswith((".conda", ".tar.bz2")):
@@ -68,11 +68,6 @@ def _package_kind(filename: str) -> str:
         return "shard"
     return "other"
 
-
-# Chunk size for the fetch → storage stream. 1 MiB keeps memory bounded
-# during conda-forge-style 100+ MB repodata pulls while still amortizing
-# syscall overhead on the write side.
-_STREAM_CHUNK = 1 * 1024 * 1024
 
 # Seconds a stopping server gives cancelled fetches to abort their write.
 _SHUTDOWN_GRACE = 5.0
@@ -103,8 +98,9 @@ def _get_client() -> httpx.AsyncClient:
     if _client is None:
         _client = httpx.AsyncClient(
             follow_redirects=True,
-            timeout=httpx.Timeout(30.0, read=120.0),
-            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            max_redirects=MAX_REDIRECTS,
+            timeout=TIMEOUT,
+            limits=CONNECTIONS,
         )
     return _client
 
@@ -200,33 +196,25 @@ def _host_of(url: httpx.URL) -> str:
 
 
 @asynccontextmanager
-async def _open_upstream(method: str, url: str) -> AsyncIterator[httpx.Response]:
+async def _open_mirror(method: str, url: str) -> AsyncIterator[httpx.Response]:
     """Request a mirror's URL and follow its redirects. The body is left to be read.
 
     The host of ``url`` is the mirror's own, whatever the port or scheme. Each
     hop to another host goes through the checked client. A refusal is the
     upstream's trouble, so it raises ``UpstreamUnavailable``.
     """
-    own = _get_client()
-    request = own.build_request(method, url)
-    own_host = _host_of(request.url)
-    for _ in range(own.max_redirects + 1):
-        client = own if _host_of(request.url) == own_host else _get_redirect_client()
-        try:
-            response = await client.send(request, stream=True, follow_redirects=False)
-        except UpstreamNotAllowed as exc:
-            # The message names the host and the setting that would allow it.
-            log.warning("mirror.redirect_refused", url=url, error=str(exc))
-            raise UpstreamUnavailable(url) from exc
-        try:
-            if response.next_request is None:
-                yield response
-                return
-            await response.aread()  # so that the connection can be reused
-            request = response.next_request
-        finally:
-            await response.aclose()
-    raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
+    own_host = _host_of(httpx.URL(url))
+
+    def client_for(hop: httpx.URL) -> httpx.AsyncClient:
+        return _get_client() if _host_of(hop) == own_host else _get_redirect_client()
+
+    try:
+        async with open_upstream(client_for, url, method) as response:
+            yield response
+    except UpstreamNotAllowed as exc:
+        # The message names the host and the setting that would allow it.
+        log.warning("mirror.redirect_refused", url=url, error=str(exc))
+        raise UpstreamUnavailable(url) from exc
 
 
 async def head_upstream(url: str) -> httpx.Response | None:
@@ -236,8 +224,8 @@ async def head_upstream(url: str) -> httpx.Response | None:
     doesn't have it. Raises ``UpstreamUnavailable`` when it can't be told.
     """
     try:
-        async with _open_upstream("HEAD", url) as response:
-            await response.aread()  # empty, but unread it would cost the connection
+        async with _open_mirror("HEAD", url) as response:
+            await discard_body(response)  # empty, but unread it would cost the connection
     except httpx.HTTPError as exc:
         log.warning("mirror.head_error", url=url, error=str(exc))
         raise UpstreamUnavailable(url) from exc
@@ -279,60 +267,43 @@ async def _stream_upstream_to_storage(
     Returns the number of bytes written, or None when the upstream doesn't
     have the file (404 or 410). Raises ``UpstreamUnavailable`` on any other
     status than 200, on a transport error and on a refused redirect, and
-    ``UpstreamTooLarge`` past ``mirror.max_file_bytes``, before the transfer if
-    the upstream announces the size. All of these are the upstream's trouble:
-    logged, not reported. Any other exception is a failure to store the file,
-    and is reported.
+    ``UpstreamAnswerRefused`` for an answer that ``read_body`` doesn't take,
+    such as one over ``mirror.max_file_bytes``. All of these are the upstream's
+    trouble: logged, not reported. Any other exception is a failure to store
+    the file, and is reported.
 
-    Memory usage is bounded to ``_STREAM_CHUNK`` bytes per in-flight request;
-    conda-forge's ~150 MB repodata no longer needs to fit in the pod all at once.
+    Memory usage is bounded to a few ``upstream_limits.CHUNK`` per in-flight
+    request, whatever the size of the file.
     """
     limit = get_settings().mirror.max_file_bytes
     content_type, content_disposition = _upstream_headers_for(filename)
     try:
-        async with _open_upstream("GET", url) as response:
+        async with _open_mirror("GET", url) as response:
             if response.status_code in _MISSING:
                 return None
             if response.status_code != 200:
                 log.warning("mirror.fetch_status", url=url, status=response.status_code)
                 raise UpstreamUnavailable(url)
 
-            # Of a compressed transfer the header gives the compressed size,
-            # while the decoded bytes are what is stored.
-            announced = response.headers.get("content-length", "")
-            if (
-                "content-encoding" not in response.headers
-                and announced.isdecimal()
-                and int(announced) > limit
-            ):
-                raise UpstreamTooLarge(limit)
-
-            async def _chunks() -> AsyncIterator[bytes]:
-                received = 0
-                async for chunk in response.aiter_bytes(_STREAM_CHUNK):
-                    received += len(chunk)
-                    if received > limit:
-                        raise UpstreamTooLarge(limit)
-                    yield chunk
-
-            # put_stream keeps peak memory at _STREAM_CHUNK regardless of
+            chunks = read_body(response, filename, limit)
+            # put_stream keeps peak memory at a chunk regardless of
             # backend and attaches the Content-Type/Disposition so Garage
             # (S3) returns them on every GET, including presigned URLs.
             if isinstance(storage, ObstoreStorage):
                 return await storage.put_stream(
                     key,
-                    _chunks(),
+                    chunks,
                     content_type=content_type,
                     content_disposition=content_disposition,
                 )
             # Test fakes / in-memory Storage: buffered path.
             buffer = bytearray()
-            async for chunk in _chunks():
+            async for chunk in chunks:
                 buffer.extend(chunk)
             await storage.put(key, bytes(buffer))
             return len(buffer)
-    except UpstreamTooLarge:
-        log.warning("mirror.fetch_too_large", url=url, limit=limit)
+    except UpstreamAnswerRefused as exc:
+        log.warning("mirror.fetch_refused", url=url, error=str(exc))
         raise
     except httpx.HTTPError as exc:
         log.warning("mirror.fetch_error", url=url, error=str(exc))
@@ -349,7 +320,7 @@ async def _stream_upstream_to_storage(
 async def fetch_package(storage: Storage, channel: Channel, subdir: str, filename: str) -> bool:
     """Fetch a package from upstream, caching forever. Returns True on success,
     False when the upstream doesn't have it; raises ``UpstreamUnavailable`` when
-    the fetch failed and ``UpstreamTooLarge`` when the file is over the limit.
+    the fetch failed and ``UpstreamAnswerRefused`` when the file is over the limit.
     Concurrent calls for the same file share one fetch and its outcome.
 
     The bytes never land in memory as a single blob — they're streamed from
@@ -377,7 +348,7 @@ async def _download_package(
     kind = _package_kind(filename)
     try:
         written = await _stream_upstream_to_storage(url, storage, key, filename)
-    except (UpstreamUnavailable, UpstreamTooLarge):
+    except (UpstreamUnavailable, UpstreamAnswerRefused):
         MIRROR_UPSTREAM_FETCHES.labels(channel=channel_name, kind=kind, result="failure").inc()
         raise
     if written is None:
@@ -402,7 +373,7 @@ async def fetch_repodata(storage: Storage, channel: Channel, subdir: str, filena
     (either already within TTL, just refreshed, or a stale fallback worth
     serving). Without a cached copy: False when the upstream doesn't have the
     file, ``UpstreamUnavailable`` when it couldn't be fetched and
-    ``UpstreamTooLarge`` when it is over the limit. Concurrent calls for the
+    ``UpstreamAnswerRefused`` when it is over the limit. Concurrent calls for the
     same file share one fetch and its outcome.
 
     Cache freshness is keyed on the object's ``last_modified`` timestamp.
@@ -435,7 +406,7 @@ async def _refresh_repodata(
 
     try:
         written = await _stream_upstream_to_storage(url, storage, key, filename)
-    except (UpstreamUnavailable, UpstreamTooLarge):
+    except (UpstreamUnavailable, UpstreamAnswerRefused):
         if meta is None:
             MIRROR_UPSTREAM_FETCHES.labels(
                 channel=channel_name, kind="repodata", result="failure"

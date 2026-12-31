@@ -7,6 +7,7 @@ one by ``upstream_client._resolve``.
 
 from __future__ import annotations
 
+import gzip
 import socket
 from http.server import BaseHTTPRequestHandler
 
@@ -22,6 +23,7 @@ from conda_server.models import Channel
 from conda_server.storage import LocalStore, ObstoreStorage
 from conda_server.upstream_client import get_upstream_client
 from tests.test_upstream_addresses import PUBLIC, _LocalServer, _Network
+from tests.test_upstream_limits import KIB, MIB, Body
 
 PRIVATE = "10.0.0.1"
 PACKAGE = "/linux-64/demo-1.0-0.conda"
@@ -47,10 +49,16 @@ class _KeepAliveServer(_LocalServer):
     def __init__(self) -> None:
         super().__init__()
         self.connections = 0
+        self.headers: dict[str, dict[str, str]] = {}
         outer = self
 
         class Handler(self._httpd.RequestHandlerClass):  # type: ignore[misc, name-defined]
             protocol_version = "HTTP/1.1"
+
+            def end_headers(self) -> None:
+                for name, value in outer.headers.get(self.path, {}).items():
+                    self.send_header(name, value)
+                super().end_headers()
 
             def setup(self) -> None:
                 outer.connections += 1
@@ -387,3 +395,88 @@ async def test_shutdown_closes_both_clients(client, hosts, servers):
     clients = [mirror._get_client(), mirror._get_redirect_client()]
     await mirror.shutdown()
     assert [c.is_closed for c in clients] == [True, True]
+
+
+class _TwoHosts:
+    """The mirror's own host redirects to another one, which redirects within itself.
+
+    Each hop has a client of its own here, as in the server, and a large body.
+    """
+
+    def __init__(self, monkeypatch, first: str, second: str = "https://other.example/y") -> None:
+        self.locations = {f"/c{PACKAGE}": first, "/x": second}
+        self.bodies: list[Body] = []
+        self.own: list[httpx.Request] = []
+        self.other: list[httpx.Request] = []
+        mirror.set_http_client(self._client(self.own))
+        monkeypatch.setattr(mirror, "_redirect_client", self._client(self.other))
+
+    def _client(self, seen: list[httpx.Request]) -> httpx.AsyncClient:
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            location = self.locations.get(request.url.path)
+            if location is None:
+                return httpx.Response(200, content=b"content")
+            self.bodies.append(Body(bytes(4 * MIB)))
+            return httpx.Response(302, headers={"Location": location}, stream=self.bodies[-1])
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+async def test_body_of_each_redirect_is_read_to_its_limit_only(client, monkeypatch, method):
+    hosts = _TwoHosts(monkeypatch, "https://other.example/x")
+    await _mirror("https://public.example/c")
+    _assert_served(await client.request(method, f"/mir{PACKAGE}"), method)
+    assert [r.url.path for r in hosts.own] == [f"/c{PACKAGE}"]
+    assert [r.url.path for r in hosts.other] == ["/x", "/y"]
+    assert len(hosts.bodies) == 2
+    for body in hosts.bodies:
+        assert body.read <= 128 * KIB
+        assert body.closed
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+@pytest.mark.parametrize("host", ["public.example", "other.example"])
+async def test_headers_of_each_hop(client, monkeypatch, method, host):
+    """Only gzip is asked for, and credentials in a redirect's address aren't sent."""
+    hosts = _TwoHosts(monkeypatch, f"https://a:b@{host}/x", f"https://a:b@{host}/y")
+    await _mirror("https://public.example/c")
+    _assert_served(await client.request(method, f"/mir{PACKAGE}"), method)
+    requests = hosts.own + hosts.other
+    assert len(requests) == 3
+    for request in requests:
+        assert request.method == method
+        assert request.headers["accept-encoding"] == "gzip"
+        assert "authorization" not in request.headers
+
+
+async def test_gzip_transfer_from_another_host(client, hosts, servers, store):
+    upstream, other, _ = servers
+    content = bytes(range(256)) * 10 * KIB
+    upstream.redirects[f"/c{PACKAGE}"] = f"http://other.example:{other.port}/x"
+    other.objects["/x"] = gzip.compress(content)
+    other.headers["/x"] = {"Content-Encoding": "gzip"}
+    await _mirror(f"http://public.example:{upstream.port}/c")
+    _assert_served(await client.get(f"/mir{PACKAGE}"), "GET", content)
+    assert (store / f"mir{PACKAGE}").read_bytes() == content
+    assert hosts.connected == [PUBLIC]
+
+
+@pytest.mark.parametrize("zipped", [False, True])
+async def test_file_over_the_limit_from_another_host(
+    client, hosts, servers, store, reports, monkeypatch, zipped
+):
+    monkeypatch.setattr(get_settings().mirror, "max_file_bytes", 100 * KIB)
+    upstream, other, _ = servers
+    upstream.redirects[f"/c{PACKAGE}"] = f"http://other.example:{other.port}/x"
+    other.objects["/x"] = gzip.compress(bytes(4 * MIB)) if zipped else bytes(4 * MIB)
+    if zipped:
+        other.headers["/x"] = {"Content-Encoding": "gzip"}
+        assert len(other.objects["/x"]) < 100 * KIB
+    await _mirror(f"http://public.example:{upstream.port}/c")
+    resp = await client.get(f"/mir{PACKAGE}")
+    assert resp.status_code == 502
+    assert str(100 * KIB) in resp.json()["detail"]
+    assert other.requests == ["/x"]
+    assert (_stored(store), reports) == ([], [])

@@ -31,12 +31,11 @@ from typing import Annotated, Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
-import msgpack
-import zstandard
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import select
 
+from conda_server import upstream_limits as limits
 from conda_server.auth import current_user, visible_channel_or_404, visible_channels_stmt
 from conda_server.db import SessionDep
 from conda_server.logging import get_logger
@@ -104,22 +103,71 @@ class UpstreamVersionsResult(BaseModel):
     truncated: bool
 
 
-@dataclass(frozen=True)
-class _ShardsIndex:
-    """What browsing needs of a CEP-16 shards index."""
+class _ShardsCache:
+    """In-process cache of shards indexes, by upstream URL and subdir.
 
-    # Package name to the 32-byte sha256 of its shard.
-    shards: dict[bytes, bytes]
-    # ``info.shards_base_url`` as the upstream wrote it. Unchecked: a search
-    # doesn't use it, so a bad one must not fail there.
-    shards_base_url: Any
+    Entries expire after ``_SHARDS_INDEX_TTL_SECONDS``. All together are
+    limited to ``INDEX_CACHE_BYTES``: the oldest are dropped for new ones.
+    """
+
+    # Counted for each entry on top of its index and URL.
+    _OVERHEAD = 1024
+
+    def __init__(self) -> None:
+        # Time of the fetch, size, index. Oldest first.
+        self._entries: dict[tuple[str, str], tuple[float, int, limits.ShardsIndex]] = {}
+        self._size = 0
+
+    def __len__(self) -> int:
+        self._drop_expired()
+        return len(self._entries)
+
+    def get(self, key: tuple[str, str]) -> limits.ShardsIndex | None:
+        self._drop_expired()
+        entry = self._entries.get(key)
+        return entry[2] if entry else None
+
+    def put(self, key: tuple[str, str], index: limits.ShardsIndex, size: int) -> None:
+        self._drop_expired()
+        self._drop(key)
+        size += len(key[0]) + self._OVERHEAD
+        self._entries[key] = (time.monotonic(), size, index)
+        self._size += size
+        while self._size > limits.INDEX_CACHE_BYTES:
+            self._drop(next(iter(self._entries)))
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._size = 0
+
+    def _drop(self, key: tuple[str, str]) -> None:
+        entry = self._entries.pop(key, None)
+        if entry is not None:
+            self._size -= entry[1]
+
+    def _drop_expired(self) -> None:
+        oldest = time.monotonic() - _SHARDS_INDEX_TTL_SECONDS
+        for key, (fetched, _, _) in list(self._entries.items()):
+            if fetched > oldest:
+                break
+            self._drop(key)
 
 
-# In-process TTL cache for the shards index. Keyed by (url, subdir);
-# each pod has its own cache. Crude but fine for the cardinality of
-# upstream channels an operator browses (typically one).
-_shards_cache: dict[tuple[str, str], tuple[float, _ShardsIndex]] = {}
-_shards_cache_lock = asyncio.Lock()
+# Each pod has its own.
+_shards_cache = _ShardsCache()
+
+
+@dataclass(slots=True)
+class _Build:
+    """A shard's record, still packed, with what it is sorted by."""
+
+    version: str
+    build: str
+    build_number: int
+    subdir: str
+    section: str
+    filename: bytes
+    packed: bytes
 
 
 def _normalize_url(url: str) -> str:
@@ -167,36 +215,34 @@ def _shard_url(upstream_url: str, subdir: str, shards_base_url: Any, sha_hex: st
     return str(url)
 
 
-def _decode_msgpack_zst(blob: bytes) -> Any:
-    """Decompress + msgpack-decode a CEP-16 shard or shards index."""
-    # Not ``decompress()``: that needs the content size in the frame header,
-    # and rattler-index writes frames without it.
-    raw = zstandard.ZstdDecompressor().decompressobj().decompress(blob)
-    return msgpack.unpackb(raw, raw=True)
-
-
-async def _fetch_shards_index(upstream_url: str, subdir: str) -> _ShardsIndex:
-    """Cached fetch of an upstream's CEP-16 shards index.
-
-    Cache TTL bounds drift; on miss we fetch fresh.
-    """
-    key = (upstream_url, subdir)
-    now = time.monotonic()
-    async with _shards_cache_lock:
-        cached = _shards_cache.get(key)
-        if cached is not None and (now - cached[0]) < _SHARDS_INDEX_TTL_SECONDS:
-            return cached[1]
-
-    url = _shards_index_url(upstream_url, subdir)
-    client = get_upstream_client()
+async def _fetch_small_file(
+    url: str, what: str, received_limit: int, limit: int
+) -> limits.SmallFile:
     try:
-        resp = await client.get(url)
+        return await limits.fetch_msgpack_zst(
+            get_upstream_client(), url, what, received_limit=received_limit, limit=limit
+        )
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"upstream fetch failed: {exc}",
         ) from exc
-    if resp.status_code == 404:
+
+
+async def _fetch_shards_index(upstream_url: str, subdir: str) -> limits.ShardsIndex:
+    """Cached fetch of an upstream's CEP-16 shards index.
+
+    Cache TTL bounds drift; on miss we fetch fresh.
+    """
+    key = (upstream_url, subdir)
+    cached = _shards_cache.get(key)
+    if cached is not None:
+        return cached
+
+    url = _shards_index_url(upstream_url, subdir)
+    what = f"{subdir}/repodata_shards.msgpack.zst"
+    fetched = await _fetch_small_file(url, what, limits.INDEX_BYTES, limits.INDEX_BYTES)
+    if fetched.status == 404:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=(
@@ -204,49 +250,77 @@ async def _fetch_shards_index(upstream_url: str, subdir: str) -> _ShardsIndex:
                 f"({url}); only sharded upstreams are supported for now"
             ),
         )
-    if resp.status_code >= 400:
+    if fetched.status >= 400:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"upstream returned {resp.status_code} for shards index",
+            detail=f"upstream returned {fetched.status} for shards index",
         )
 
-    decoded = _decode_msgpack_zst(resp.content)
-    shards = decoded.get(b"shards") if isinstance(decoded, dict) else None
-    if not isinstance(shards, dict):
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="upstream shards index is malformed",
-        )
-
-    info = decoded.get(b"info")
-    index = _ShardsIndex(
-        shards=shards,
-        shards_base_url=info.get(b"shards_base_url") if isinstance(info, dict) else None,
-    )
-
-    async with _shards_cache_lock:
-        _shards_cache[key] = (now, index)
+    index = await asyncio.to_thread(limits.read_shards_index, fetched.content, what)
+    _shards_cache.put(key, index, len(fetched.content))
     return index
 
 
-async def _fetch_shard(url: str) -> dict[str, Any] | None:
-    """Fetch + decode one per-name shard. Returns None on 404."""
-    client = get_upstream_client()
-    try:
-        resp = await client.get(url)
-    except httpx.HTTPError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"upstream fetch failed: {exc}",
-        ) from exc
-    if resp.status_code == 404:
+async def _fetch_shard(url: str, what: str) -> bytes | None:
+    """Fetch one per-name shard, unpacked. Returns None on 404."""
+    fetched = await _fetch_small_file(url, what, limits.SHARD_RECEIVED_BYTES, limits.SHARD_BYTES)
+    if fetched.status == 404:
         return None
-    if resp.status_code >= 400:
+    if fetched.status >= 400:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"upstream returned {resp.status_code} for shard",
+            detail=f"upstream returned {fetched.status} for shard",
         )
-    return _decode_msgpack_zst(resp.content)
+    return fetched.content
+
+
+def _newest_versions(
+    shard: bytes, what: str, name: str, subdir: str
+) -> tuple[list[UpstreamVersion], bool]:
+    """The newest versions in a shard, and whether there are more.
+
+    Only what they are sorted by is unpacked for all of them.
+    """
+    builds: list[_Build] = []
+    with limits.malformed(what):
+        for section, filename, packed in limits.read_shard(shard, what):
+            info = limits.unpack_record(packed, what)
+            if isinstance(info, dict):
+                builds.append(
+                    _Build(
+                        version=_str(info.get(b"version")) or "",
+                        build=_str(info.get(b"build")) or "",
+                        build_number=int(info.get(b"build_number") or 0),
+                        subdir=_str(info.get(b"subdir")) or subdir,
+                        section=section,
+                        filename=filename,
+                        packed=packed,
+                    )
+                )
+        # Of two archives of one build, the ".conda" comes first.
+        builds.sort(key=lambda build: build.section != "packages.conda")
+        builds = sort_versions(builds)
+        versions = [
+            _upstream_version(build, limits.unpack_record(build.packed, what), name)
+            for build in builds[:_MAX_VERSIONS_PER_PACKAGE]
+        ]
+    return versions, len(builds) > len(versions)
+
+
+def _upstream_version(build: _Build, info: dict[bytes, Any], name: str) -> UpstreamVersion:
+    return UpstreamVersion(
+        name=_str(info.get(b"name")) or name,
+        version=build.version,
+        build=build.build,
+        build_number=build.build_number,
+        subdir=build.subdir,
+        filename=build.filename.decode("utf-8", errors="replace"),
+        size=_int_or_none(info.get(b"size")),
+        sha256=_str_or_none(info.get(b"sha256")),
+        md5=_str_or_none(info.get(b"md5")),
+        depends=_str_list(info.get(b"depends")),
+        constrains=_str_list(info.get(b"constrains")),
+    )
 
 
 @router.get("/search", response_model=UpstreamSearchResult)
@@ -336,8 +410,9 @@ async def upstream_versions(
             versions=[],
             truncated=False,
         )
+    what = f"{subdir}/{sha_bytes.hex()}.msgpack.zst"
     shard = await _fetch_shard(
-        _shard_url(upstream_url, subdir, index.shards_base_url, sha_bytes.hex())
+        _shard_url(upstream_url, subdir, index.shards_base_url, sha_bytes.hex()), what
     )
     if shard is None:
         return UpstreamVersionsResult(
@@ -350,30 +425,7 @@ async def upstream_versions(
 
     # Shard contains both old-style ".tar.bz2" entries under "packages"
     # and modern ".conda" entries under "packages.conda". Surface both.
-    out: list[UpstreamVersion] = []
-    for section_key in (b"packages.conda", b"packages"):
-        section = shard.get(section_key) or {}
-        for filename_bytes, info in section.items():
-            if not isinstance(info, dict):
-                continue
-            out.append(
-                UpstreamVersion(
-                    name=_str(info.get(b"name")) or name,
-                    version=_str(info.get(b"version")) or "",
-                    build=_str(info.get(b"build")) or "",
-                    build_number=int(info.get(b"build_number") or 0),
-                    subdir=_str(info.get(b"subdir")) or subdir,
-                    filename=filename_bytes.decode("utf-8", errors="replace"),
-                    size=_int_or_none(info.get(b"size")),
-                    sha256=_str_or_none(info.get(b"sha256")),
-                    md5=_str_or_none(info.get(b"md5")),
-                    depends=_str_list(info.get(b"depends")),
-                    constrains=_str_list(info.get(b"constrains")),
-                )
-            )
-    out = sort_versions(out)
-    truncated = len(out) > _MAX_VERSIONS_PER_PACKAGE
-    out = out[:_MAX_VERSIONS_PER_PACKAGE]
+    out, truncated = await asyncio.to_thread(_newest_versions, shard, what, name, subdir)
 
     if target is not None and out:
         existing = await session.execute(

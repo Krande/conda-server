@@ -322,8 +322,14 @@ checked and sent to object storage. The space needed at the busiest moment is
 
 An upload request keeps one archive there at a time, however many it brings,
 and an import job downloads four at once. The 2 GiB are for upstream repodata
-during import previews. The body of a request is only read once its sender is
-known to have write access to the channel.
+during import previews. A preview of an upstream with sharded repodata needs a
+few megabytes. Of one without, it keeps the unpacked `repodata.json` of each
+subdir it reads, up to 1 GiB for one file and 3 GiB in all; a preview that
+would need more is refused with 502. Allow 3 GiB for each preview that may run
+at once if your users import from very large channels without shards.
+
+The body of a request is only read once its sender is known to have write
+access to the channel.
 
 The Helm chart limits the volume with `tmpVolume.sizeLimit`, `10Gi` by
 default: four uploads and one import job at once, with files of 1 GiB.
@@ -359,12 +365,21 @@ If the upstream redirects to another internal host, list that one too. An
 invalid entry stops the server at startup. In the Helm chart the setting is
 `app.upstreamAllowedInternal`.
 
+What such an upstream sends is limited in size, as received and unpacked, and
+a shards index or shard also in time (120 seconds). The limits fit the largest
+public channels several times over. An answer over a limit is refused with 502
+and a message that names the file and the limit; during an import it is that
+file's error. A transfer may be compressed with gzip. One in deflate, br
+or zstd is refused; any other `Content-Encoding` is ignored, and the bytes are
+taken as they come.
+
 **Mirror channels:** the host in a mirror's URL needs no entry, even if it is
 internal, as only admins can enter it. It may also redirect to itself (another
 path, port or scheme). When a redirect leads to **another** host, the rules
-above apply to that one, on every hop: if it is internal, list it. Otherwise the client gets a
-502, or the cached repodata if there is any, nothing is stored, and the log
-has a `mirror.redirect_refused` warning that names the host.
+above apply to that one, on every hop: if it is internal, list it. Otherwise
+the client gets a 502, or the cached repodata if there is any, nothing is
+stored, and the log has a `mirror.redirect_refused` warning that names the
+host.
 
 **With an outgoing proxy** (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`), the
 proxy resolves the name and makes the connection, so the server can't check
