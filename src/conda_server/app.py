@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
-from conda_server import __version__, mirror, upstream_client, upstream_limits
+from conda_server import __version__, import_preview, mirror, upstream_client, upstream_limits
 from conda_server.api import about as about_api
 from conda_server.api import audit as audit_api
 from conda_server.api import auth as auth_api
@@ -51,6 +51,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+        await import_preview.shutdown()
         await mirror.shutdown()
         await upstream_client.shutdown()
         await stop_recording()

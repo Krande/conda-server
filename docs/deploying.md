@@ -325,8 +325,9 @@ and an import job downloads four at once. The 2 GiB are for upstream repodata
 during import previews. A preview of an upstream with sharded repodata needs a
 few megabytes. Of one without, it keeps the unpacked `repodata.json` of each
 subdir it reads, up to 1 GiB for one file and 3 GiB in all; a preview that
-would need more is refused with 502. Allow 3 GiB for each preview that may run
-at once if your users import from very large channels without shards.
+would need more is refused with 502. One preview runs at a time in each server
+process, so allow 3 GiB instead of 2 if your users import from very large
+channels without shards.
 
 The body of a request is only read once its sender is known to have write
 access to the channel.
@@ -341,6 +342,24 @@ at once. If you write your own manifests, set `sizeLimit` on the `emptyDir` for
 With `storage.backend=local` the packages are on a volume of their own and
 don't count here. If that is an `emptyDir` too
 (`storage.persistence.enabled=false`), an eviction loses them.
+
+## Memory for import previews
+
+The solve of an import preview runs in a process of its own, with a memory limit
+of 1 GiB. Allow that much on top of what the server itself needs. The process
+ends with the preview, and its memory is free again then. One package of
+conda-forge takes 0.1 to 0.4 GB; 95 packages at once, some of them for three
+platforms, take up to 0.85 GB.
+
+- A preview that needs more memory than the limit, or more than 120 seconds, is
+  refused with 502 and a message that says which. The server goes on.
+- Each server process runs one preview at a time. Up to four more wait, 30
+  seconds at most, and then get a 503.
+- The process gets no database address, session secret or storage credentials.
+- The memory limit works on Linux only. Elsewhere the preview runs without one,
+  and the log has an `import.preview_without_memory_limit` warning.
+
+The Helm chart's default memory limit, `3Gi`, has room for this.
 
 ## Upstream addresses
 

@@ -189,11 +189,9 @@ ingress:
 # ---------------------------------------------------------------------
 # Resource requests + limits for the API pod.
 #
-# Memory note: the import-preview endpoint runs rattler.solve() which
-# pulls each selected platform's parsed repodata into memory (~500 MB
-# per platform for conda-forge). Multi-platform previews can spike to
-# 2+ GiB, so the limit here is set well above what the steady state
-# needs. Drop to 1Gi if you've disabled the import feature.
+# Memory note: an import preview solves in a process of its own with a
+# memory limit of 1 GiB, one at a time in each pod. The limit here has to
+# hold that on top of what the server needs itself.
 # ---------------------------------------------------------------------
 resources:
   requests:

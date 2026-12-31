@@ -8,26 +8,30 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import datetime as _dt
-import pathlib
-import tempfile
 from datetime import datetime
 from typing import Annotated, Any
 
-import rattler
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from conda_server.auth import current_user, require_channel_writer
 from conda_server.db import SessionDep
 from conda_server.import_job import _get_or_create_package_row, _run_import_job
+from conda_server.import_preview import (
+    PreviewItem,
+    PreviewProcessFailed,
+    PreviewUnavailable,
+    PreviewUnsolvable,
+    solve_in_process,
+)
+from conda_server.issue_report import report_exception
+from conda_server.issue_report.middleware import route_of
 from conda_server.logging import get_logger
 from conda_server.mirror_listing import parse_conda_filename
 from conda_server.models import Channel, ImportJob, Package, PackageVersion, User
 from conda_server.package_values import check_package_name
-from conda_server.publish import VALID_SUBDIRS, package_name_str
-from conda_server.upstream_repodata import UpstreamRepodata
+from conda_server.publish import VALID_SUBDIRS
 
 router = APIRouter()
 log = get_logger(__name__)
@@ -53,16 +57,6 @@ class ImportRequest(BaseModel):
     target_platforms: list[str] = Field(default_factory=list, max_length=10)
 
 
-class PreviewItem(BaseModel):
-    name: str
-    version: str
-    build: str
-    subdir: str
-    filename: str
-    size: int | None
-    depends: list[str]
-
-
 class PreviewResult(BaseModel):
     upstream_url: str
     direct_requested: list[PreviewItem]
@@ -71,87 +65,11 @@ class PreviewResult(BaseModel):
     total_new_bytes: int
 
 
-# Permissive virtual-package shims keyed by target subdir. The pod can't
-# detect virtuals for the requesting client's machine, but every modern
-# conda-forge build pins __glibc / __osx / __win at a floor we can
-# satisfy with a high enough version. False positives are acceptable
-# here — the operator decides whether to import, then conda/pixi
-# re-solves on the install side with real virtuals.
-_VIRTUAL_PACKAGE_FAKES: dict[str, list[tuple[str, str, str]]] = {
-    "linux-64": [
-        ("__archspec", "1", "x86_64"),
-        ("__linux", "6.0", "0"),
-        ("__unix", "0", "0"),
-        ("__glibc", "2.99", "0"),
-    ],
-    "linux-aarch64": [
-        ("__archspec", "1", "aarch64"),
-        ("__linux", "6.0", "0"),
-        ("__unix", "0", "0"),
-        ("__glibc", "2.99", "0"),
-    ],
-    "linux-ppc64le": [
-        ("__archspec", "1", "ppc64le"),
-        ("__linux", "6.0", "0"),
-        ("__unix", "0", "0"),
-        ("__glibc", "2.99", "0"),
-    ],
-    "osx-64": [
-        ("__archspec", "1", "x86_64"),
-        ("__osx", "14.0", "0"),
-        ("__unix", "0", "0"),
-    ],
-    "osx-arm64": [
-        ("__archspec", "1", "arm64"),
-        ("__osx", "14.0", "0"),
-        ("__unix", "0", "0"),
-    ],
-    "win-64": [
-        ("__archspec", "1", "x86_64"),
-        ("__win", "0", "0"),
-    ],
-}
-
-
-def _virtual_packages_for(subdirs: set[str]) -> list[rattler.GenericVirtualPackage]:
-    """Pick a virtual-package set covering every subdir in the request."""
-    out: list[rattler.GenericVirtualPackage] = []
-    seen: set[tuple[str, str, str]] = set()
-    for subdir in subdirs:
-        for triple in _VIRTUAL_PACKAGE_FAKES.get(subdir, []):
-            if triple in seen:
-                continue
-            seen.add(triple)
-            name, version, build = triple
-            out.append(
-                rattler.GenericVirtualPackage(
-                    rattler.PackageName(name),
-                    rattler.Version(version),
-                    rattler.BuildString(build),
-                )
-            )
-    return out
-
-
-# rattler.solve wants a Gateway. The upstream's repodata comes from an
-# UpstreamRepodata source, which the gateway doesn't cache, so this one stays
-# empty; its directory is under the temp directory so TMPDIR moves it.
-_GATEWAY: rattler.Gateway | None = None
-_GATEWAY_CACHE_DIR = pathlib.Path(tempfile.gettempdir()) / "rattler-cache"
-
-
-def _get_solver_gateway() -> rattler.Gateway:
-    global _GATEWAY
-    if _GATEWAY is None:
-        _GATEWAY_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        _GATEWAY = rattler.Gateway(cache_dir=_GATEWAY_CACHE_DIR)
-    return _GATEWAY
-
-
 @router.post("/{name}/import/preview", response_model=PreviewResult)
 async def import_preview(
     name: str,
     payload: ImportRequest,
+    request: Request,
     session: SessionDep,
     user: Annotated[User, Depends(current_user)],
     channel: Annotated[Channel, Depends(require_channel_writer)],
@@ -160,10 +78,11 @@ async def import_preview(
 
     Builds an exact-pin MatchSpec for each requested ``(name, version,
     build)`` (parsed from the filename), then runs ``rattler.solve``
-    against the upstream channel. The resulting ``RepoDataRecord`` set
-    is the full transitive closure including dependencies the operator
-    didn't pick. Each record is then categorised against the target
-    channel's existing rows:
+    against the upstream channel, in a process of its own with a memory
+    limit (see ``conda_server.import_preview``). The resulting
+    ``RepoDataRecord`` set is the full transitive closure including
+    dependencies the operator didn't pick. Each record is then
+    categorised against the target channel's existing rows:
 
     - ``direct_requested``: the files the operator picked.
     - ``transitive_new``: deps that aren't in this channel yet — the
@@ -173,8 +92,8 @@ async def import_preview(
     Mirror channels are rejected for the same reason as ``import``.
 
     Network egress: the upstream's repodata is fetched through
-    ``UpstreamRepodata``, which refuses non-public addresses. It is kept for
-    the solves of this request and dropped afterwards.
+    ``UpstreamRepodata`` in that process, which refuses non-public addresses.
+    It is kept for the solves of this request and dropped afterwards.
     """
     _ = name, user
     if channel.mirror_url:
@@ -214,14 +133,6 @@ async def import_preview(
                 detail=f"invalid target platform {plat!r}",
             )
 
-    try:
-        gateway = _get_solver_gateway()
-    except OSError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"can't create rattler cache dir: {exc}",
-        ) from exc
-
     # Solve once per (spec, target_subdir). Calling rattler.solve with
     # multiple host platforms in one shot picks ONE platform's worth of
     # deps (constrained by virtual packages) — for noarch picks that
@@ -229,44 +140,35 @@ async def import_preview(
     # iterate explicitly: for a noarch pick, run the solve once per
     # target platform so the union covers every requested platform's
     # full closure.
-    records: list[Any] = []
-    seen: set[tuple[str, str]] = set()
-    with UpstreamRepodata(upstream_url) as source:
-        for spec, pick_subdir in spec_jobs:
-            if pick_subdir == "noarch":
-                target_subdirs = list(payload.target_platforms) or ["linux-64"]
-            else:
-                target_subdirs = [pick_subdir]
+    noarch_targets = payload.target_platforms or ["linux-64"]
+    solves = [
+        (spec, target_subdir)
+        for spec, pick_subdir in spec_jobs
+        for target_subdir in (noarch_targets if pick_subdir == "noarch" else [pick_subdir])
+    ]
 
-            for target_subdir in target_subdirs:
-                solve_subdirs = {target_subdir, "noarch"}
-                virtuals = _virtual_packages_for({target_subdir})
-                try:
-                    batch = await rattler.solve(
-                        sources=[source],
-                        specs=[spec],
-                        gateway=gateway,
-                        platforms=sorted(solve_subdirs),
-                        virtual_packages=virtuals,
-                        timeout=_dt.timedelta(seconds=60),
-                    )
-                except Exception as exc:
-                    if source.refused is not None:
-                        raise source.refused from exc
-                    # rattler raises a SolverError with a structured "no
-                    # candidates" message — surface it verbatim, prefixed
-                    # with the failing spec + platform so the UI can
-                    # pinpoint which pick broke.
-                    raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                        detail=(f"solve failed for {spec!r} on {target_subdir}: {exc}"),
-                    ) from exc
-                for r in batch:
-                    key = (r.subdir, r.file_name)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    records.append(r)
+    async def disconnected() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    # A refused address or answer is turned into 400 or 502 by the app's handlers.
+    try:
+        records = await solve_in_process(upstream_url, solves, disconnected())
+    except PreviewUnsolvable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    except PreviewUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    except PreviewProcessFailed as exc:
+        log.exception("import.preview_failed", upstream=upstream_url)
+        report_exception(exc, kind="request", where=route_of(request.scope))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="the import preview failed in the server; the server's log says why",
+        ) from exc
 
     direct_set = {(p.subdir, p.filename) for p in payload.packages}
     existing_result = await session.execute(
@@ -281,25 +183,15 @@ async def import_preview(
     transitive_existing: list[PreviewItem] = []
     total_new_bytes = 0
 
-    for r in records:
-        item = PreviewItem(
-            name=package_name_str(r.name),
-            version=str(r.version),
-            build=str(r.build),
-            subdir=r.subdir,
-            filename=r.file_name,
-            size=r.size,
-            depends=list(r.depends or []),
-        )
-        key = (r.subdir, r.file_name)
+    for record in records:
+        key = (record.subdir, record.filename)
         if key in direct_set:
-            direct.append(item)
+            direct.append(record)
         elif key in existing:
-            transitive_existing.append(item)
+            transitive_existing.append(record)
         else:
-            transitive_new.append(item)
-            if r.size:
-                total_new_bytes += r.size
+            transitive_new.append(record)
+            total_new_bytes += record.size or 0
 
     return PreviewResult(
         upstream_url=upstream_url,

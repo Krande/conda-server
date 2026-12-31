@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+import json
 import os
+import sys
+import threading
+import time
 from collections.abc import AsyncIterator
+from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
@@ -85,6 +92,93 @@ def local_storage(tmp_path):
         yield storage
     finally:
         storage_module.reset_storage()
+
+
+class LocalServer:
+    """HTTP server on 127.0.0.1 that records the paths it is asked for."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.redirects: dict[str, str] = {}
+        self.requests: list[str] = []
+        # Seconds between the bytes of a body.
+        self.pause = 0.0
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                outer.requests.append(self.path)
+                body = outer.objects.get(self.path, b"")
+                if self.path in outer.redirects:
+                    self.send_response(302)
+                    self.send_header("Location", outer.redirects[self.path])
+                else:
+                    self.send_response(200 if self.path in outer.objects else 404)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command == "GET":
+                    with suppress(ConnectionError):
+                        for part in (body,) if not outer.pause else map(bytes, zip(body)):
+                            self.wfile.write(part)
+                            time.sleep(outer.pause)
+
+            do_HEAD = do_GET
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._httpd.server_port
+        threading.Thread(target=self._httpd.serve_forever, args=(0.01,), daemon=True).start()
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+
+@pytest.fixture
+def local_server():
+    server = LocalServer()
+    yield server
+    server.close()
+
+
+@pytest.fixture
+def allow(app, monkeypatch):
+    """Let users' upstreams lead to these hosts and networks."""
+    from conda_server.config import UpstreamSettings, get_settings
+
+    def _allow(*entries: str) -> None:
+        checked = UpstreamSettings(allowed_internal=list(entries))
+        monkeypatch.setattr(get_settings(), "upstream", checked)
+
+    return _allow
+
+
+@pytest.fixture
+def preview_patches(monkeypatch):
+    """Makes patched limits and names hold in the process of a preview, too.
+
+    They are read when it starts. See ``tests/preview_launcher.py``.
+    """
+    from conda_server import import_preview, upstream_limits
+
+    patches: dict = {"names": None, "connected": None}
+    environment = import_preview._environment
+
+    def _with_patches(directory: str) -> dict[str, str]:
+        limits = {
+            name: value
+            for name, value in vars(upstream_limits).items()
+            if name.isupper() and isinstance(value, int | float)
+        }
+        text = json.dumps({**patches, "limits": limits})
+        return environment(directory) | {"TEST_PREVIEW_PATCHES": text}
+
+    launcher = str(Path(__file__).with_name("preview_launcher.py"))
+    monkeypatch.setattr(import_preview, "_COMMAND", (sys.executable, "-P", launcher))
+    monkeypatch.setattr(import_preview, "_environment", _with_patches)
+    return patches
 
 
 @pytest.fixture(autouse=True)
