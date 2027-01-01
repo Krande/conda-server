@@ -10,6 +10,10 @@ groups:
         annotations:
           summary: "conda-server reindex failures in {{ $labels.channel }}"
           description: "{{ $value }} reindex failure(s) in the last 15m for channel {{ $labels.channel }}."
+      # The second part is for index files served from an old copy. Each is tried
+      # once a minute at most, however many clients ask for it, so it is set
+      # against index refreshes only: many package fetches would hide it. Its
+      # window is shorter than "for", or a single failed refresh would fire it.
       - alert: CondaServerMirrorUpstreamErrorRate
         expr: |
           (
@@ -17,11 +21,17 @@ groups:
           ) / (
             sum by (channel) (rate(conda_server_mirror_upstream_fetches_total[15m])) > 0
           ) > 0.25
+          or
+          (
+            sum by (channel) (rate(conda_server_mirror_upstream_fetches_total{result="stale_fallback"}[8m]))
+          ) / (
+            sum by (channel) (rate(conda_server_mirror_upstream_fetches_total{kind="repodata", result=~"success|stale_fallback"}[8m])) > 0
+          ) > 0.25
         for: 10m
         labels: { severity: warning }
         annotations:
           summary: "conda-server mirror upstream errors high in {{ $labels.channel }}"
-          description: ">25% of upstream fetches for {{ $labels.channel }} failed in the last 15m."
+          description: ">25% of upstream fetches for {{ $labels.channel }} failed in the last 15m, or >25% of its index refreshes in the last 8m. Clients may be getting an old index."
       - alert: CondaServerReindexStuck
         expr: |
           increase(conda_server_reindex_duration_seconds_bucket{le="+Inf"}[1h])
