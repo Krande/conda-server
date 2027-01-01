@@ -312,7 +312,7 @@ def test_only_local_storage_ignores_case(local_storage):
 
 @pytest.mark.asyncio
 async def test_a_storage_that_cannot_be_opened_stops_neither_startup_nor_a_create(
-    admin, app, tmp_path, monkeypatch
+    file_database, admin, app, tmp_path, monkeypatch
 ):
     """Comparing prefixes needs to know about letter case, but not the storage."""
     (tmp_path / "file").write_bytes(b"")
