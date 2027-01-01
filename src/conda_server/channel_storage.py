@@ -15,17 +15,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import unicodedata
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 
 from sqlalchemy import delete, literal, select, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
-from conda_server.config import get_settings
 from conda_server.db import get_engine, get_sessionmaker
 from conda_server.issue_report import report_exception
 from conda_server.logging import get_logger
 from conda_server.models import Channel, ChannelStorageWipe
-from conda_server.storage import get_storage
+from conda_server.storage import get_storage, names_ignore_case
 
 log = get_logger(__name__)
 
@@ -59,13 +58,9 @@ def normalize_prefix(raw: str) -> str:
 
 
 def _segments(path: str) -> tuple[str, ...]:
-    """Path segments for comparing; the storage root has none.
-
-    A local directory may be on a case-insensitive file system, where
-    ``A`` and ``a`` are the same place. Object stores tell them apart.
-    """
+    """Path segments for comparing; the storage root has none."""
     path = path.strip("/")
-    if get_settings().storage.backend == "local":
+    if names_ignore_case():
         path = path.casefold()
     return tuple(path.split("/")) if path else ()
 
@@ -195,8 +190,9 @@ async def _wipe(wipe_id: int, lock_conn: AsyncConnection | None) -> None:
 
     ``lock_conn`` is the connection holding the Postgres lock. If it
     breaks, the lock is gone and another process may finish this wipe and
-    free the prefix, so it is checked before every delete, and the row is
-    removed through it.
+    free the prefix, so it is checked right before every batch of deletes,
+    and the row is removed through it. A wipe that loses the lock therefore
+    deletes at most the one batch already under way.
     """
     sm = get_sessionmaker()
     async with sm() as session:
@@ -207,16 +203,20 @@ async def _wipe(wipe_id: int, lock_conn: AsyncConnection | None) -> None:
             _segments(p) for p in (await session.execute(select(Channel.storage_prefix))).scalars()
         ]
 
-    async def may_delete(key: str) -> bool:
+    async def may_delete(keys: Sequence[str]) -> Sequence[str]:
         if lock_conn is not None:
             await lock_conn.execute(text("SELECT 1"))
-        segments = _segments(key)
-        return not any(_contains(other, segments) for other in live)
+        if not inside:
+            return keys
+        return [
+            key for key in keys if not any(_contains(other, _segments(key)) for other in inside)
+        ]
 
     # No new channel can overlap a recorded wipe, but channels that
     # overlapped before that was enforced can, and they keep their objects.
     prefix = wipe.storage_prefix.strip("/")
     own = _segments(prefix)
+    inside = [other for other in live if _contains(own, other)]
     deleted = 0
     if any(_contains(other, own) for other in live):
         log.warning("channel.storage_wipe_skipped", channel=wipe.channel_name, reason="in use")

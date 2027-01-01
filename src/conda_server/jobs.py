@@ -12,6 +12,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from conda_server.models import Channel, ImportJob, MaintenanceJob
 
+#: Length of ``ImportJob.error`` and ``MaintenanceJob.error``. SQLite takes a
+#: longer text, Postgres refuses it.
+_ERROR_MAX = 2048
+
+
+def error_text(exc: BaseException) -> str:
+    """The reason to store for a failure: never empty, and fit for the column.
+
+    Some exceptions have no text, a timeout for one; those give their kind.
+    Characters a database refuses are written as escapes: unpaired surrogates,
+    which have no UTF-8 form, and the null character, refused by Postgres.
+    """
+    text = str(exc).encode("utf-8", "backslashreplace").decode("utf-8")
+    text = text.replace("\x00", "\\x00")
+    return (text if text.strip() else type(exc).__name__)[:_ERROR_MAX]
+
 
 async def _live_job[Job: (ImportJob, MaintenanceJob)](
     session: AsyncSession, model: type[Job], job_id: int, channel_name: str

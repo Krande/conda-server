@@ -11,13 +11,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sqlite3
+from collections import Counter
 from unittest.mock import AsyncMock, MagicMock
 
+import obstore
 import pytest
 import pytest_asyncio
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import select
+from obstore.store import MemoryStore
+from sqlalchemy import select, text
 
 from conda_server import channel_storage, cleanup
 from conda_server import storage as storage_module
@@ -33,8 +36,17 @@ from conda_server.config import StorageSettings, get_settings, reset_settings
 from conda_server.db import Base, configure_engine, dispose_engine, get_sessionmaker
 from conda_server.models import Channel, ChannelStorageWipe, User
 from conda_server.publish import ADVISORY_LOCK_NAMESPACE
-from conda_server.storage import build_storage
+from conda_server.storage import (
+    DELETE_BATCH,
+    DELETE_FAILURES_IN_A_ROW,
+    ObstoreStorage,
+    Storage,
+    build_storage,
+)
 from tests.conftest import make_session_cookie
+
+from .test_commit_under_lock import separate_connections  # noqa: F401 - used by a test
+from .test_migrations import database  # noqa: F401 - used by separate_connections
 
 
 class _GatedWipe:
@@ -52,6 +64,70 @@ class _GatedWipe:
         self.started.set()
         await self.release.wait()
         return await self._inner.delete_prefix(*args, **kwargs)
+
+
+class _Deletes:
+    """Stands in for ``obstore.delete_async``: records the calls, can refuse keys.
+
+    Object stores delete the other keys of a list when they refuse one. The
+    local store stops at the first error, which ``stop_at_error`` imitates.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self.refuses = lambda key: False
+        self.stop_at_error = False
+        self.real = obstore.delete_async
+
+    async def before(self) -> None:
+        """Runs in each call once it is recorded."""
+
+    async def __call__(self, store, paths) -> None:
+        keys = [paths] if isinstance(paths, str) else list(paths)
+        self.calls.append(keys)
+        await self.before()
+        refused = None
+        for key in keys:
+            if self.refuses(key):
+                refused = PermissionError(f"delete of {key} refused")
+                if self.stop_at_error:
+                    break
+            else:
+                await self.real(store, key)
+        if refused:
+            raise refused
+
+
+@pytest.fixture
+def deletes(monkeypatch):
+    recorder = _Deletes()
+    monkeypatch.setattr(obstore, "delete_async", recorder)
+    return recorder
+
+
+def _list_by_file_name(storage, monkeypatch) -> None:
+    """Make listings sorted by file name, so that they mix directories."""
+    real_list = storage.list
+
+    async def by_name(prefix=""):
+        entries = [meta async for meta in real_list(prefix)]
+        for meta in sorted(entries, key=lambda meta: meta.key.rsplit("/", 1)[1]):
+            yield meta
+
+    monkeypatch.setattr(storage, "list", by_name)
+
+
+async def _wipe_of(prefix: str) -> int:
+    wipe = ChannelStorageWipe(channel_name="old", storage_prefix=prefix)
+    await _seed(wipe)
+    return wipe.id
+
+
+async def _fill(storage, prefix: str, count: int) -> set[str]:
+    keys = {f"{prefix}/noarch/{number:04}.conda" for number in range(count)}
+    for key in keys:
+        await storage.put(key, b"1")
+    return keys
 
 
 @pytest.fixture(autouse=True)
@@ -220,6 +296,41 @@ async def test_letter_case_matters_only_in_object_stores(admin, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_an_open_storage_says_itself_whether_letter_case_matters(
+    admin, local_storage, monkeypatch
+):
+    assert (await _create(admin, "one", "data")).status_code == 201
+    assert (await _create(admin, "two", "Data")).status_code == 409
+    monkeypatch.setattr(local_storage, "names_ignore_case", False)
+    assert (await _create(admin, "two", "Data")).status_code == 201
+
+
+def test_only_local_storage_ignores_case(local_storage):
+    assert local_storage.names_ignore_case
+    assert not ObstoreStorage(MemoryStore(), supports_signing=False).names_ignore_case
+
+
+@pytest.mark.asyncio
+async def test_a_storage_that_cannot_be_opened_stops_neither_startup_nor_a_create(
+    file_database, admin, app, tmp_path, monkeypatch
+):
+    """Comparing prefixes needs to know about letter case, but not the storage."""
+    (tmp_path / "file").write_bytes(b"")
+    monkeypatch.setattr(get_settings().storage, "url", str(tmp_path / "file" / "objects"))
+    with pytest.raises(OSError):
+        storage_module.get_storage()
+    await _seed(Channel(name="one", storage_prefix="a"), Channel(name="two", storage_prefix="A/b"))
+    log = MagicMock()
+    monkeypatch.setattr(channel_storage, "log", log)
+    async with app.router.lifespan_context(app):
+        assert [call.args for call in log.warning.call_args_list] == [
+            ("channel.storage_prefix_overlap",)
+        ]
+        assert (await _create(admin, "three", "c")).status_code == 201
+        assert (await _create(admin, "four", "C")).status_code == 409
+
+
+@pytest.mark.asyncio
 async def test_only_one_of_two_concurrent_creates_passes(file_database, admin, monkeypatch):
     check = channel_storage.ensure_prefix_free
 
@@ -268,29 +379,131 @@ async def test_interrupted_wipe_is_resumed_by_the_cleanup_loop(
 
 
 @pytest.mark.asyncio
-async def test_failed_wipe_keeps_the_prefix_and_is_retried(admin, local_storage, monkeypatch):
+@pytest.mark.parametrize("stop_at_error", [False, True])
+async def test_failed_wipe_keeps_the_prefix_and_is_retried(
+    admin, local_storage, deletes, monkeypatch, stop_at_error
+):
     """One object that cannot be deleted is enough: the prefix is not empty."""
+    monkeypatch.setattr(storage_module, "DELETE_BATCH", 5)
+    log = MagicMock()
+    monkeypatch.setattr(storage_module, "log", log)
     assert (await _create(admin, "one")).status_code == 201
-    for name in ("x", "y", "z"):
-        await local_storage.put(f"one/noarch/{name}.conda", b"1")
-    real_delete = local_storage.delete
-
-    async def flaky_delete(key):
-        if key.endswith("y.conda"):
-            raise OSError("backend unavailable")
-        await real_delete(key)
-
-    monkeypatch.setattr(local_storage, "delete", flaky_delete)
+    await _fill(local_storage, "one", 12)
+    stuck = "one/noarch/0003.conda"
+    deletes.refuses = lambda key: key == stuck
+    deletes.stop_at_error = stop_at_error
     assert (await admin.delete("/api/channels/one")).status_code == 204
-    assert await _keys(local_storage) == {"one/noarch/y.conda"}
+    assert await _keys(local_storage) == {stuck}
     assert await _pending() == ["one"]
     assert (await _create(admin, "one")).status_code == 409
+    reasons = [
+        call.kwargs
+        for call in log.warning.call_args_list
+        if call.args == ("storage.delete_failed",)
+    ]
+    assert reasons == [{"key": stuck, "prefix": "one/", "error": f"delete of {stuck} refused"}]
 
-    monkeypatch.setattr(local_storage, "delete", real_delete)
+    deletes.refuses = lambda key: False
     await run_pending_wipes()
     assert await _keys(local_storage) == set()
     assert await _pending() == []
     assert (await _create(admin, "one")).status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_a_storage_that_refuses_everything_is_not_asked_for_every_object(
+    app, local_storage, deletes
+):
+    wipe_id = await _wipe_of("old")
+    keys = await _fill(local_storage, "old", 1000)
+    deletes.refuses = lambda key: True
+    await run_wipe(wipe_id)
+    assert len(deletes.calls) == 1000 / DELETE_BATCH + DELETE_FAILURES_IN_A_ROW
+    assert await _keys(local_storage) == keys
+    assert await _pending() == ["old"]
+
+    deletes.refuses = lambda key: False
+    await run_wipe(wipe_id)
+    assert await _keys(local_storage) == set()
+    assert await _pending() == []
+
+
+@pytest.mark.asyncio
+async def test_undeletable_objects_do_not_shield_those_listed_after_them(
+    app, local_storage, deletes, monkeypatch
+):
+    """Giving up early must not leave the same deletable objects every time."""
+    _list_by_file_name(local_storage, monkeypatch)
+    wipe_id = await _wipe_of("old")
+    count = 2 * DELETE_FAILURES_IN_A_ROW
+    stuck = set(sorted(await _fill(local_storage, "old", 2 * count))[:count])
+    deletes.refuses = stuck.__contains__
+    deletes.stop_at_error = True
+    # A run that reaches none of the others has a chance of 1 in 4000.
+    for _ in range(2 * count):
+        await run_wipe(wipe_id)
+    assert await _keys(local_storage) == stuck
+    assert await _pending() == ["old"]
+
+
+@pytest.mark.asyncio
+async def test_an_object_gone_after_the_listing_counts_as_deleted(
+    app, local_storage, deletes, tmp_path, monkeypatch
+):
+    """Both in a batch and, as that one fails, among those deleted one by one."""
+    wipe_id = await _wipe_of("old")
+    await _fill(local_storage, "old", 20)
+    real_list = local_storage.list
+
+    async def racing_list(prefix=""):
+        entries = [meta async for meta in real_list(prefix)]
+        if entries:
+            (tmp_path / "objects" / entries[0].key).unlink()
+        for meta in entries:
+            yield meta
+
+    monkeypatch.setattr(local_storage, "list", racing_list)
+    await run_wipe(wipe_id)
+    assert await _keys(local_storage) == set()
+    assert await _pending() == []
+
+
+@pytest.mark.asyncio
+async def test_a_wipe_cancelled_during_a_batch_stays_pending(
+    app, local_storage, deletes, monkeypatch
+):
+    monkeypatch.setattr(storage_module, "DELETE_BATCH", 5)
+    wipe_id = await _wipe_of("old")
+    await _fill(local_storage, "old", 20)
+    second = asyncio.Event()
+
+    async def hold_the_second():
+        if len(deletes.calls) == 2:
+            second.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(deletes, "before", hold_the_second)
+    wipe = asyncio.create_task(run_wipe(wipe_id))
+    async with asyncio.timeout(10):
+        await second.wait()
+    wipe.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await wipe
+    assert len(deletes.calls) == 2
+    assert len(await _keys(local_storage)) == 15
+    assert await _pending() == ["old"]
+
+    await run_wipe(wipe_id)
+    assert await _keys(local_storage) == set()
+    assert await _pending() == []
+
+
+@pytest.mark.asyncio
+async def test_a_storage_without_a_bulk_delete_deletes_one_by_one(local_storage, deletes):
+    keys = await _fill(local_storage, "old", 3)
+    await Storage.delete_many(local_storage, sorted(keys))
+    assert deletes.calls == [[key] for key in sorted(keys)]
+    assert await _keys(local_storage) == set()
 
 
 @pytest.mark.asyncio
@@ -315,6 +528,60 @@ async def test_existing_overlap_spares_the_live_channel(
     assert (await admin.delete("/api/channels/one")).status_code == 204
     assert await _keys(local_storage) == survivors
     assert await _pending() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_fails", [False, True])
+@pytest.mark.parametrize("ignore_case", [False, True])
+@pytest.mark.parametrize(
+    ("wiped", "live", "spared", "spared_ignoring_case"),
+    [
+        ("data", "data", {"data", "data/sub"}, {"data", "data/sub"}),
+        ("data/sub", "data", {"data/sub"}, {"data/sub"}),
+        ("data", "data/sub", {"data/sub"}, {"data/sub"}),
+        ("data", "database", set(), set()),
+        ("data", "DATA", set(), {"data", "data/sub"}),
+        ("data/sub", "Data", set(), {"data/sub"}),
+        ("data", "data/Sub", set(), {"data/sub"}),
+        ("data", "data/up", set(), {"data/UP"}),
+    ],
+)
+async def test_a_batch_spares_the_objects_of_a_live_channel(
+    app,
+    local_storage,
+    deletes,
+    monkeypatch,
+    wiped,
+    live,
+    spared,
+    spared_ignoring_case,
+    ignore_case,
+    batch_fails,
+):
+    """Also when what a failed batch left behind is deleted one by one."""
+    monkeypatch.setattr(storage_module, "DELETE_BATCH", 7)
+    monkeypatch.setattr(local_storage, "names_ignore_case", ignore_case)
+    _list_by_file_name(local_storage, monkeypatch)
+    objects = {
+        prefix: await _fill(local_storage, prefix, 10)
+        for prefix in ("data", "data/sub", "data/subway", "data/UP", "database")
+    }
+    everything = set().union(*objects.values())
+    if batch_fails:
+        deletes.stop_at_error = True
+        # Only as part of a list, so that the second pass deletes it.
+        deletes.refuses = lambda key: len(deletes.calls[-1]) > 1 and key.endswith("0004.conda")
+    await _seed(Channel(name="live", storage_prefix=live))
+    await run_wipe(await _wipe_of(wiped))
+
+    prefixes = spared_ignoring_case if ignore_case else spared
+    kept = set().union(*(objects[prefix] for prefix in prefixes))
+    if wiped in prefixes:
+        kept = everything  # the live channel owns all of the wiped prefix
+    under_wiped = {key for key in everything if key.startswith(f"{wiped}/")}
+    assert await _keys(local_storage) == everything - under_wiped | kept
+    assert await _pending() == []
+    assert not {key for call in deletes.calls for key in call} & kept
 
 
 @pytest.mark.asyncio
@@ -380,6 +647,58 @@ async def test_wipe_stops_without_the_postgres_lock(
     await run_wipe(wipe.id)
     assert await _keys(local_storage) == {"one/noarch/x.conda"}
     assert await _pending() == ["one"]
+
+
+@pytest.mark.asyncio
+async def test_deletes_and_lock_checks_go_in_batches(app, local_storage, deletes, monkeypatch):
+    wipe_id = await _wipe_of("old")
+    keys = await _fill(local_storage, "old", 1000)
+    engine = _postgres_engine(True)
+    monkeypatch.setattr(channel_storage, "get_engine", lambda: engine)
+    await run_wipe(wipe_id)
+    assert [len(call) for call in deletes.calls] == [250] * 4
+    assert {key for call in deletes.calls for key in call} == keys
+    conn = engine.connect.return_value.__aenter__.return_value
+    statements = Counter(str(call.args[0]).split()[0] for call in conn.execute.await_args_list)
+    assert statements == {"SELECT": 4, "DELETE": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+async def test_a_lock_lost_between_two_batches_stops_the_wipe(
+    separate_connections,  # noqa: F811 - the imported fixture
+    local_storage,
+    deletes,
+    monkeypatch,
+):
+    """The batch under way is the last one; a later run does the rest."""
+    wipe_id = await _wipe_of("old")
+    await _fill(local_storage, "old", 2 * DELETE_BATCH + 1)
+
+    async def end_the_connection_with_the_lock():
+        if len(deletes.calls) > 1:
+            return
+        async with get_sessionmaker()() as session:
+            # With a timeout it returns once the connection has ended.
+            ended = await session.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid, 10000) FROM pg_locks"
+                    " WHERE locktype = 'advisory' AND classid = :namespace AND objid = :wipe_id"
+                    " AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+                ),
+                {"namespace": WIPE_LOCK_NAMESPACE, "wipe_id": wipe_id},
+            )
+            assert ended.scalars().all() == [True]
+
+    monkeypatch.setattr(deletes, "before", end_the_connection_with_the_lock)
+    await run_wipe(wipe_id)
+    assert [len(call) for call in deletes.calls] == [DELETE_BATCH]
+    assert len(await _keys(local_storage)) == DELETE_BATCH + 1
+    assert await _pending() == ["old"]
+
+    await run_wipe(wipe_id)
+    assert await _keys(local_storage) == set()
+    assert await _pending() == []
 
 
 def test_migration_up_and_down_with_overlapping_prefixes(tmp_path, monkeypatch):
