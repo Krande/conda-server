@@ -8,7 +8,8 @@ independently disableable:
   short by a restart. See ``conda_server.channel_storage``.
 * **Mirror retention** — once a day, deletes what mirror channels have kept
   for longer than their own ``mirror_retention_days``. Channels without one
-  keep everything. See ``conda_server.mirror_retention``.
+  keep everything. After a failure, also of a single file, it runs again
+  after an hour. See ``conda_server.mirror_retention``.
 * **Import job prune** — TTL delete of terminal ``ImportJob`` rows so the
   table doesn't accumulate one row per import forever.
 * **About backfill trickle** — opens a small, fixed number of archives
@@ -32,6 +33,7 @@ rules — see deploying.md for the bucket-level config.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -50,8 +52,10 @@ from conda_server.storage import get_storage
 
 log = get_logger(__name__)
 
-# It lists the whole storage of each channel concerned, so not with every tick.
+# It lists the whole storage of each channel concerned, so not with every tick,
+# not even after a failure.
 _MIRROR_PRUNE_SECONDS = 86400
+_MIRROR_PRUNE_RETRY_SECONDS = 3600
 
 
 async def prune_import_jobs(*, max_age: timedelta) -> int:
@@ -129,8 +133,9 @@ async def cleanup_loop() -> None:
 
     Started by the FastAPI lifespan as an asyncio task. Each sweep is
     wrapped in try/except so a transient DB hiccup doesn't kill the
-    loop — the next tick will retry. Pending storage wipes have no
-    switch: they keep their prefix unusable until they finish.
+    loop — the next tick will retry, or for the mirror retention the first
+    one an hour later. Pending storage wipes have no switch: they keep
+    their prefix unusable until they finish.
     """
     cfg = get_settings().cleanup
     prune_enabled = cfg.import_job_ttl_days > 0
@@ -141,7 +146,7 @@ async def cleanup_loop() -> None:
 
     interval = max(60, cfg.interval_seconds)
     ttl = timedelta(days=cfg.import_job_ttl_days)
-    mirrors_pruned: float | None = None
+    mirrors_due = -math.inf
     while True:
         try:
             await run_pending_wipes()
@@ -151,15 +156,18 @@ async def cleanup_loop() -> None:
             report_exception(exc, kind="job", where="cleanup sweep")
             log.exception("cleanup.sweep_failed")
 
-        if mirrors_pruned is None or time.monotonic() - mirrors_pruned >= _MIRROR_PRUNE_SECONDS:
-            mirrors_pruned = time.monotonic()
+        if time.monotonic() >= mirrors_due:
+            failed = True
             try:
-                await prune_mirrors()
+                _, failed = await prune_mirrors()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 report_exception(exc, kind="job", where="cleanup sweep")
                 log.exception("cleanup.sweep_failed")
+            mirrors_due = time.monotonic() + (
+                _MIRROR_PRUNE_RETRY_SECONDS if failed else _MIRROR_PRUNE_SECONDS
+            )
 
         if prune_enabled:
             try:

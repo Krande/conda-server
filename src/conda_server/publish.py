@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import rattler
-from sqlalchemy import select, text
+from sqlalchemy import Row, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from conda_server.db import get_sessionmaker
@@ -393,13 +393,26 @@ async def require_channel(session: AsyncSession, channel: Channel) -> None:
     """Raise :class:`ChannelGone` unless ``channel`` still exists.
 
     Deleting a channel takes its write lock, so the answer holds as long
-    as the caller has the lock. More than the id is compared because
-    SQLite gives the id of a deleted row to the next one.
+    as the caller has the lock.
     """
-    columns = (Channel.name, Channel.storage_prefix, Channel.created_at)
+    columns = (Channel.id, Channel.name, Channel.storage_prefix, Channel.created_at)
     row = (await session.execute(select(*columns).where(Channel.id == channel.id))).one_or_none()
-    if row is None or tuple(row) != (channel.name, channel.storage_prefix, channel.created_at):
+    if row is None or not is_same_channel(row, channel):
         raise ChannelGone(f"channel {channel.name!r} was deleted")
+
+
+def is_same_channel(found: Channel | Row[Any], channel: Channel) -> bool:
+    """Whether ``found``, read later, is still ``channel`` and not a new one.
+
+    More than the id is compared because SQLite gives the id of a deleted
+    row to the next one.
+    """
+    return (found.id, found.name, found.storage_prefix, found.created_at) == (
+        channel.id,
+        channel.name,
+        channel.storage_prefix,
+        channel.created_at,
+    )
 
 
 async def _make_visible(storage: Storage, channel: Channel, items: Sequence[StagedPackage]) -> None:

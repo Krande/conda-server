@@ -261,6 +261,13 @@ default).
 - Once a day, and at startup, the API deletes the packages and index shards
   that were fetched longer ago than that. It goes by when a file was fetched,
   not by when it was last used; what is needed again is fetched again.
+- A change of the retention holds at once, also for a clean-up that is running:
+  it goes on with the new number, or ends if packages are now kept for good.
+- If files can't be deleted, the log has `mirror.prune_file_failed` for each
+  and `mirror.prune_failed` for the channel, which is also
+  [reported](#issue-reporting), once per clean-up. The next one then comes
+  after an hour instead of a day, or after
+  `CONDA_SERVER_CLEANUP__INTERVAL_SECONDS` if that is longer.
 - A package that the upstream has removed in the meantime can't be fetched
   again. Keep packages for good if the mirror is also your archive.
 - A channel whose storage prefix overlaps another channel's is skipped, with
