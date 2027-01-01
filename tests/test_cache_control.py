@@ -198,7 +198,7 @@ async def test_hidden_and_missing_channel_answer_alike(app, client, storage, met
 
     paths = [f"/{{}}/linux-64/{f}" for f in ("repodata.json", SHARD, PACKAGE, "other.txt")]
     if method == "GET":
-        paths += ["/api/channels/{}", "/api/channels/{}/packages"]
+        paths += [f"/api/channels/{{}}{rest}" for rest in ("", "/packages", "/package-summaries")]
     for path in paths:
         hidden, missing = [
             await client.request(method, path.format(name), headers=headers)

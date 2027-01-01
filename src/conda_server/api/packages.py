@@ -13,10 +13,11 @@ from conda_server.auth import current_user_optional, visible_channel_or_404
 from conda_server.db import SessionDep
 from conda_server.mirror_listing import cached_package, cached_packages
 from conda_server.models import Channel, Package, PackageVersion, User
+from conda_server.package_summary import PackageSummary, summarize_mirror, summarize_rows
 from conda_server.storage import get_storage
 from conda_server.versions import sort_versions, version_ranks
 
-router = APIRouter(prefix="/channels/{channel_name}/packages", tags=["packages"])
+router = APIRouter(prefix="/channels/{channel_name}", tags=["packages"])
 
 
 class PackageVersionOut(BaseModel):
@@ -163,7 +164,10 @@ def _about_source(ordered: list[Any]) -> Any | None:
 
 
 def _package_out(pkg: Package) -> PackageOut:
-    return _package_out_from(pkg.name, pkg.description, pkg.versions)
+    # ``sort_versions`` leaves equal versions (1.0 and 1.0.0) of one build in
+    # the order they come in, and a database may return rows in any.
+    stored = sorted(pkg.versions, key=lambda v: v.id)
+    return _package_out_from(pkg.name, pkg.description, stored)
 
 
 def _package_out_from(
@@ -193,7 +197,7 @@ def _package_out_from(
     )
 
 
-@router.get("", response_model=list[PackageOut])
+@router.get("/packages", response_model=list[PackageOut])
 async def list_packages(
     channel_name: str,
     session: SessionDep,
@@ -213,7 +217,25 @@ async def list_packages(
     return [_package_out(p) for p in result.scalars()]
 
 
-@router.get("/{name}", response_model=PackageOut)
+# Not below /packages, where the next segment is a package of any name.
+@router.get("/package-summaries", response_model=list[PackageSummary])
+async def list_package_summaries(
+    channel_name: str,
+    session: SessionDep,
+    user: Annotated[User | None, Depends(current_user_optional)],
+) -> list[PackageSummary]:
+    """Each package's newest version, platforms and number of versions.
+
+    Far smaller than the list of all packages with all of their versions,
+    and in the same order.
+    """
+    channel = await visible_channel_or_404(session, channel_name, user)
+    if channel.mirror_url:
+        return await summarize_mirror(get_storage(), channel)
+    return await summarize_rows(session, channel)
+
+
+@router.get("/packages/{name}", response_model=PackageOut)
 async def get_package(
     channel_name: str,
     name: str,

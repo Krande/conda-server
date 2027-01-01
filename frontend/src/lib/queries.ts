@@ -40,6 +40,7 @@ import type {
   IssueReportingSettings,
   IssueReportingStatus,
   Package,
+  PackageSummary,
   UpstreamSearchResult,
   UpstreamVersionsResult,
 } from "./types";
@@ -51,6 +52,8 @@ export const queryKeys = {
   channels: ["channels"] as const,
   channel: (name: string) => ["channels", name] as const,
   members: (channel: string) => ["channels", channel, "members"] as const,
+  // The summaries of all packages. Also the start of every single package's
+  // key, so that invalidating it refreshes those too.
   packages: (channel: string) => ["channels", channel, "packages"] as const,
   package: (channel: string, name: string) =>
     ["channels", channel, "packages", name] as const,
@@ -185,10 +188,10 @@ export function useChannel(name: string | undefined) {
   });
 }
 
-export function usePackages(channel: string | undefined) {
-  return useQuery<Package[]>({
+export function usePackageSummaries(channel: string | undefined) {
+  return useQuery<PackageSummary[]>({
     queryKey: channel ? queryKeys.packages(channel) : ["packages", "unknown"],
-    queryFn: ({ signal }) => packages.list(channel!, signal),
+    queryFn: ({ signal }) => packages.summaries(channel!, signal),
     enabled: !!channel,
   });
 }

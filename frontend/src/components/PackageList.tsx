@@ -2,7 +2,7 @@ import { useRef } from "react";
 import { Link } from "react-router-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Card, CardHeader } from "./ui/Card";
-import type { Package } from "@/lib/types";
+import type { PackageSummary } from "@/lib/types";
 
 const ROW_HEIGHT = 64;
 
@@ -24,7 +24,7 @@ export function PackageList({
   packages,
 }: {
   channelName: string;
-  packages: Package[];
+  packages: PackageSummary[];
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
 
@@ -55,8 +55,6 @@ export function PackageList({
         >
           {virtualizer.getVirtualItems().map((vi) => {
             const pkg = packages[vi.index]!;
-            const latest = pkg.versions[0];
-            const subdirs = Array.from(new Set(pkg.versions.map((v) => v.subdir)));
             return (
               <Link
                 key={pkg.name}
@@ -74,27 +72,27 @@ export function PackageList({
                 </div>
                 {/* Mobile: compact one-liner with the key facts. */}
                 <div className="flex items-center gap-2 truncate text-xs text-slate-500 sm:hidden dark:text-slate-400">
-                  <span className="truncate text-slate-700 dark:text-slate-300">{latest?.version ?? "—"}</span>
+                  <span className="truncate text-slate-700 dark:text-slate-300">{pkg.latest_version ?? "—"}</span>
                   <span aria-hidden>·</span>
                   <span className="tabular-nums">
-                    {pkg.versions.length} ver{pkg.versions.length === 1 ? "" : "s"}
+                    {pkg.version_count} ver{pkg.version_count === 1 ? "" : "s"}
                   </span>
-                  {subdirs.length > 0 && (
+                  {pkg.subdirs.length > 0 && (
                     <>
                       <span aria-hidden>·</span>
-                      <span className="truncate">{subdirs.join(", ")}</span>
+                      <span className="truncate">{pkg.subdirs.join(", ")}</span>
                     </>
                   )}
                 </div>
                 {/* sm+: restored grid columns. */}
                 <div className="hidden text-slate-700 sm:col-span-3 sm:block sm:self-center dark:text-slate-300">
-                  {latest?.version ?? "—"}
+                  {pkg.latest_version ?? "—"}
                 </div>
                 <div className="hidden truncate text-xs text-slate-500 sm:col-span-2 sm:block sm:self-center dark:text-slate-400">
-                  {subdirs.join(", ") || "—"}
+                  {pkg.subdirs.join(", ") || "—"}
                 </div>
                 <div className="hidden tabular-nums text-slate-500 sm:col-span-2 sm:block sm:self-center sm:text-right dark:text-slate-400">
-                  {pkg.versions.length}
+                  {pkg.version_count}
                 </div>
               </Link>
             );

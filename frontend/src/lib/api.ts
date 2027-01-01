@@ -14,6 +14,7 @@ import type {
   IssueReportingStatus,
   IssueReportingTestResult,
   Package,
+  PackageSummary,
   UpstreamSearchResult,
   UpstreamVersionsResult,
 } from "./types";
@@ -223,9 +224,9 @@ export interface UploadResult {
 }
 
 export const packages = {
-  list: (channel: string, signal?: AbortSignal) =>
-    api<Package[]>(
-      `/channels/${encodeURIComponent(channel)}/packages`,
+  summaries: (channel: string, signal?: AbortSignal) =>
+    api<PackageSummary[]>(
+      `/channels/${encodeURIComponent(channel)}/package-summaries`,
       { signal },
     ),
   get: (channel: string, name: string, signal?: AbortSignal) =>

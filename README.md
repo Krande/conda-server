@@ -46,7 +46,8 @@ from it.
 A package's page shows the summary, description and links from the package's
 own `about.json`, the install command, and every build. Expanding a build
 shows its dependencies, license and build date, and can list the files inside
-the archive.
+the archive. Of a package with more than 100 builds the page shows 100 at
+first, with buttons for more, and can be narrowed to one platform.
 
 ![The widgets package: description, documentation links, install commands, and the 1.2.0 build expanded to show its dependencies](docs/screenshots/package.png)
 

@@ -141,10 +141,11 @@ test.describe("package upload", () => {
         },
       }),
     );
+    await page.route("**/api/channels/demo/package-summaries", (route) =>
+      route.fulfill({ json: [] }),
+    );
     await page.route("**/api/channels/demo/packages", (route) =>
-      route.request().method() === "POST"
-        ? route.fulfill({ status: 202, json: answer })
-        : route.fulfill({ json: [] }),
+      route.fulfill({ status: 202, json: answer }),
     );
     await page.goto("/channels/demo");
     await page.locator('input[type="file"][accept=".conda,.tar.bz2"]').setInputFiles(
