@@ -5,6 +5,7 @@ Skipped where the ``helm`` command isn't installed.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import tomllib
@@ -336,3 +337,27 @@ def test_backup_repository_password_uses_the_name_k8up_reads():
     docs = render(values="prod-values.yaml")
     rest = docs["Schedule", "rel-conda-server-backup"]["spec"]["backend"]["rest"]
     assert set(rest) == {"url", "userSecretRef", "passwordSecretReg"}
+
+
+@needs_helm
+@pytest.mark.parametrize("kind", ["PrometheusRule", "ConfigMap"])
+def test_mirror_alert_counts_refreshes_that_fell_back_to_an_old_copy(kind):
+    docs = render(
+        *INLINE_SECRET,
+        *EXTERNAL_DB,
+        "metricsAlerts.enabled=true",
+        f"metricsAlerts.kind={kind}",
+    )
+    if kind == "ConfigMap":
+        [text] = docs[kind, "rel-conda-server-alerts"]["data"].values()
+        spec = yaml.safe_load(text)
+    else:
+        spec = docs[kind, "rel-conda-server"]["spec"]
+    alerts = {rule["alert"]: rule for group in spec["groups"] for rule in group["rules"]}
+    rule = alerts["CondaServerMirrorUpstreamErrorRate"]
+    _, index_part = rule["expr"].split("\nor\n")
+    assert 'result="stale_fallback"' in index_part
+    # Longer than "for", a window would hold a single failed refresh until the alert fires.
+    windows = [int(minutes) for minutes in re.findall(r"\[(\d+)m\]", index_part)]
+    assert windows and max(windows) < int(rule["for"].removesuffix("m"))
+    assert "old index" in rule["annotations"]["description"]

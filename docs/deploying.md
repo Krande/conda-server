@@ -250,6 +250,35 @@ One day is well past any legitimate import duration. The app does **not**
 look for multiparts left by an earlier process — the bucket-level rule is
 a one-time config that survives pod restarts.
 
+## When a mirror's upstream is away
+
+A mirror channel refreshes a cached index file (`repodata.json` and the like)
+once it is older than the channel's cache time, 15 minutes by default. If that
+fails, clients keep getting the file from the last refresh that worked. Every
+cause is treated alike: a timeout, a full disk on this server, a file that has
+grown too large or was deleted upstream, or an error status.
+
+- The first request after the expiry, and those that arrive while it waits, can
+  be held up: for up to 30 seconds if the upstream doesn't accept connections,
+  and 120 seconds if it accepts them and then sends nothing.
+- After that, no request waits. The upstream is left alone for 60 seconds for
+  this file; the next request then starts a new try in the background and gets
+  the cached copy at once. Once a try succeeds, clients get the new file. If
+  nobody asks for the file for an hour after a failure, the next request waits
+  for the upstream again.
+- Each server process keeps track of this for itself, and forgets it when it
+  restarts.
+- A file without a cached copy is asked for on every request, and the client
+  gets a 502 while the upstream is away.
+
+Each failed refresh of a cached file counts as `result="stale_fallback"` in
+`conda_server_mirror_upstream_fetches_total`. The chart's alert
+`CondaServerMirrorUpstreamErrorRate` (with `metricsAlerts.enabled`) fires when
+more than a quarter of a channel's index refreshes keep failing like this for
+about 10 minutes; a single failure doesn't raise it. It sees only what clients
+ask for: a mirror whose index is asked for less than every 8 minutes or so may
+raise none.
+
 ## Space used by mirror channels
 
 A mirror channel keeps every package it has fetched. To limit that, set a

@@ -17,6 +17,7 @@ os.environ.setdefault("CONDA_SERVER_AUTH__SESSION_HTTPS_ONLY", "false")
 
 @pytest_asyncio.fixture
 async def app():
+    from conda_server import mirror
     from conda_server.app import create_app
     from conda_server.config import reset_settings
     from conda_server.db import Base, configure_engine, dispose_engine
@@ -25,6 +26,8 @@ async def app():
 
     reset_settings()
     reset_storage()
+    # The channels of every test have the same ids.
+    mirror._failed_refreshes.clear()
     # Its queue stays bound to the event loop of the test that last ran its worker.
     reporter.reset()
     # Each test gets a fresh in-memory SQLite engine so schema state doesn't leak.

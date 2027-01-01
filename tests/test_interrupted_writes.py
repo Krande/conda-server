@@ -227,7 +227,7 @@ async def test_mirrored_package_cut_off_by_upstream_is_fetched_again(
 
 @pytest.mark.asyncio
 async def test_repodata_refresh_cut_off_by_upstream_keeps_the_earlier_copy(
-    client, storage, upstream
+    client, storage, upstream, monkeypatch
 ):
     key = "ch/linux-64/repodata.json"
     earlier = b'{"packages":{}}'
@@ -242,8 +242,12 @@ async def test_repodata_refresh_cut_off_by_upstream_keeps_the_earlier_copy(
     assert resp.content == earlier
     assert await storage.get(key) == earlier
 
+    # Once the pause is over, the next request starts a try without waiting for it.
+    monkeypatch.setattr(mirror, "_REFRESH_PAUSE", 0)
     resp = await client.get(f"/{key}")
-    assert resp.content == b'{"packages":{},"v":2}'
+    assert resp.content == earlier
+    await asyncio.wait([fetch.task for fetch in mirror._fetches.values()], timeout=10)
+    assert await storage.get(key) == b'{"packages":{},"v":2}'
 
 
 @pytest.mark.asyncio
