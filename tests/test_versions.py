@@ -11,7 +11,13 @@ from dataclasses import dataclass
 
 import pytest
 
-from conda_server.versions import compare_versions, sort_versions, version_key, version_ranks
+from conda_server.versions import (
+    compare_artifacts,
+    compare_versions,
+    sort_versions,
+    version_key,
+    version_ranks,
+)
 
 
 @dataclass
@@ -109,3 +115,20 @@ def test_version_ranks_treat_equivalent_spellings_as_one_rank():
 @pytest.mark.parametrize("raw", ["", "   ", "..", "1.0-broken-*"])
 def test_pathological_strings_do_not_raise(raw):
     assert compare_versions(raw, "1.0") in (-1, 0, 1)
+
+
+def test_comparing_two_artifacts_agrees_with_sorting_them():
+    artifacts = [
+        _Artifact(version=version, build=build, build_number=number, subdir=subdir)
+        for version in ("1.9", "1.10", "1.0", "1", "1.0rc1", "no version")
+        for build in ("a", "b")
+        for number in (0, 1)
+        for subdir in ("linux-64", "noarch")
+    ]
+    for a in artifacts:
+        for b in artifacts:
+            # Equal ones stay in the order they come in.
+            a_first = sort_versions([a, b])[0] is a
+            b_first = sort_versions([b, a])[0] is b
+            order = compare_artifacts(a, b)
+            assert (order <= 0, order >= 0) == (a_first, b_first), (a, b)

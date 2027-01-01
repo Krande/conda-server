@@ -55,14 +55,15 @@ export function stubBackend(routes: Record<string, Answer | (() => Answer)>) {
   return { count: (route: string) => requests.filter((r) => r === route).length };
 }
 
-export function renderPage(ui: ReactNode) {
+/** Render `ui` with the app's providers, as if the browser were at `address`. */
+export function renderPage(ui: ReactNode, address = "/") {
   // Retries, as the app's own client does: what polls must not add to them.
   const client = new QueryClient({
     defaultOptions: { queries: { retry: 2, staleTime: 30_000 } },
   });
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter>{ui}</MemoryRouter>
+      <MemoryRouter initialEntries={[address]}>{ui}</MemoryRouter>
     </QueryClientProvider>,
   );
   return userEvent.setup({ advanceTimers: (ms) => vi.advanceTimersByTimeAsync(ms) });

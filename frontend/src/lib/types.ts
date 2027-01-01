@@ -116,6 +116,16 @@ export interface Package {
   versions: PackageVersion[];
 }
 
+/** What the channel page shows of a package. */
+export interface PackageSummary {
+  name: string;
+  // Null for a package without versions.
+  latest_version: string | null;
+  // The platform with the newest file first.
+  subdirs: string[];
+  version_count: number;
+}
+
 export interface ApiToken {
   id: number;
   // First few characters of the raw token (e.g. "cs_AbC12xY"), so a token

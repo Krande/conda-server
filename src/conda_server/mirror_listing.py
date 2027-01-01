@@ -18,8 +18,11 @@ client will fetch whatever it needs directly anyway.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import NamedTuple
 
 from conda_server.models import Channel
 from conda_server.storage import Storage
@@ -34,6 +37,23 @@ _KNOWN_SUBDIRS = (
     "osx-arm64",
     "win-64",
 )
+
+
+#: Files read from the listing before other requests get a turn.
+_FILES_PER_TURN = 1000
+
+
+class CachedFile(NamedTuple):
+    """A package file in the mirror's storage, as far as its key tells."""
+
+    name: str
+    version: str
+    build: str
+    build_number: int
+    subdir: str
+    filename: str
+    size: int
+    last_modified: float | None
 
 
 @dataclass
@@ -88,16 +108,20 @@ def _build_number_from(build: str) -> int:
     return int(tail) if tail.isdigit() else 0
 
 
-async def cached_packages(storage: Storage, channel: Channel) -> list[_Package]:
-    """List cached packages grouped by name, parsed from storage filenames.
+async def cached_files(storage: Storage, channel: Channel) -> AsyncIterator[CachedFile]:
+    """The package files of a mirror, in the order the storage lists them.
 
-    No repodata read, no JSON parsing — just the object listing. Memory is
-    bounded by the count of cached filenames (a few bytes each).
+    No repodata read, no JSON parsing — just the object listing. Anything
+    that isn't a package file of a known subdir is left out.
     """
     prefix = channel.storage_prefix.strip("/")
-    merged: dict[str, _Package] = {}
+    seen = 0
 
     async for meta in storage.list(f"{prefix}/"):
+        seen += 1
+        if seen % _FILES_PER_TURN == 0:
+            # The listing arrives whole, so nothing else here ever waits.
+            await asyncio.sleep(0)
         rel = meta.key[len(prefix) :].lstrip("/")
         parts = rel.split("/", 1)
         if len(parts) != 2:
@@ -109,18 +133,38 @@ async def cached_packages(storage: Storage, channel: Channel) -> list[_Package]:
         if parsed is None:
             continue
         name, version, build = parsed
-        pkg = merged.setdefault(name, _Package(name=name))
+        yield CachedFile(
+            name=name,
+            version=version,
+            build=build,
+            build_number=_build_number_from(build),
+            subdir=subdir,
+            filename=filename,
+            size=meta.size,
+            last_modified=meta.last_modified,
+        )
+
+
+async def cached_packages(storage: Storage, channel: Channel) -> list[_Package]:
+    """Cached packages grouped by name, each with all of its files.
+
+    Memory is bounded by the count of cached filenames (a few bytes each).
+    """
+    merged: dict[str, _Package] = {}
+
+    async for file in cached_files(storage, channel):
+        pkg = merged.setdefault(file.name, _Package(name=file.name))
         pkg.versions.append(
             _PackageVersion(
-                version=version,
-                build=build,
-                build_number=_build_number_from(build),
-                subdir=subdir,
-                filename=filename,
-                size=meta.size,
+                version=file.version,
+                build=file.build,
+                build_number=file.build_number,
+                subdir=file.subdir,
+                filename=file.filename,
+                size=file.size,
                 created_at=(
-                    datetime.fromtimestamp(meta.last_modified, tz=UTC)
-                    if meta.last_modified is not None
+                    datetime.fromtimestamp(file.last_modified, tz=UTC)
+                    if file.last_modified is not None
                     else None
                 ),
             )

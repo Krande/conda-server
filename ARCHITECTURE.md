@@ -209,6 +209,7 @@ src/conda_server/
   auth.py           authlib OIDC + bearer tokens
   cli.py            Typer CLI (serve / reindex / backfill-about / channel)
   backfill.py       shared info/about.json backfill pass (CLI, admin job, sweep)
+  package_summary.py  one line per package for the channel page
   channel_storage.py  storage prefix rules, wiping deleted channels
   cleanup.py        periodic in-pod maintenance sweeps
   package_about.py  info/about.json extraction from .conda / .tar.bz2

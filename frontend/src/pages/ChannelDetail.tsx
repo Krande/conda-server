@@ -10,13 +10,13 @@ import { ChannelMembersCard } from "@/components/ChannelMembersCard";
 import { ImportFromUpstreamCard } from "@/components/ImportFromUpstreamCard";
 import { PackageList } from "@/components/PackageList";
 import { UploadPackageCard } from "@/components/UploadPackageCard";
-import { useChannel, usePackages } from "@/lib/queries";
+import { useChannel, usePackageSummaries } from "@/lib/queries";
 
 export default function ChannelDetail() {
   const { channel: name } = useParams<{ channel: string }>();
   const [filter, setFilter] = useState("");
   const channelQ = useChannel(name);
-  const packagesQ = usePackages(name);
+  const packagesQ = usePackageSummaries(name);
 
   if (channelQ.isLoading) return <PageSpinner />;
   if (channelQ.error) return <ErrorState error={channelQ.error} />;

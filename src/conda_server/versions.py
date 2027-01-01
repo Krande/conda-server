@@ -22,17 +22,21 @@ from typing import Any, Protocol
 import rattler
 
 
-class _Artifact(Protocol):
+class Artifact(Protocol):
     """The subset of a package-version row this module orders by.
 
     Structural, not nominal: both the ``PackageVersion`` ORM model and
     the mirror listing's filename-derived dataclass satisfy it.
     """
 
-    version: str
-    build: str
-    build_number: int
-    subdir: str
+    @property
+    def version(self) -> str: ...
+    @property
+    def build(self) -> str: ...
+    @property
+    def build_number(self) -> int: ...
+    @property
+    def subdir(self) -> str: ...
 
 
 # Longer strings count as unparseable, without a place in the cache. The
@@ -80,7 +84,7 @@ def compare_versions(a: str, b: str) -> int:
 version_key: Any = functools.cmp_to_key(compare_versions)
 
 
-def sort_versions[ArtifactT: _Artifact](versions: Iterable[ArtifactT]) -> list[ArtifactT]:
+def sort_versions[ArtifactT: Artifact](versions: Iterable[ArtifactT]) -> list[ArtifactT]:
     """Order artifacts newest-version-first.
 
     Full ordering: version descending, then build number descending
@@ -99,7 +103,21 @@ def sort_versions[ArtifactT: _Artifact](versions: Iterable[ArtifactT]) -> list[A
     return ordered
 
 
-def version_ranks(ordered: Iterable[_Artifact]) -> list[int]:
+def compare_artifacts(a: Artifact, b: Artifact) -> int:
+    """Which of two artifacts ``sort_versions`` puts first, without sorting.
+
+    Negative for ``a``, positive for ``b``, 0 when it keeps the order they
+    came in. For picking the newest of many in one pass.
+    """
+    # Mostly builds of one version, where there is nothing to parse.
+    if a.version != b.version and (order := compare_versions(b.version, a.version)):
+        return order
+    key_a = (-a.build_number, a.subdir, a.build)
+    key_b = (-b.build_number, b.subdir, b.build)
+    return (key_a > key_b) - (key_a < key_b)
+
+
+def version_ranks(ordered: Iterable[Artifact]) -> list[int]:
     """Dense 0-based rank per artifact, given the output of ``sort_versions``.
 
     Rank 0 is the newest version; artifacts sharing a version (different
