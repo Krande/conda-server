@@ -348,8 +348,7 @@ export function ImportFromUpstreamCard({ channel }: { channel: Channel }) {
 
         {activeJobId !== null && (
           <ImportJobProgressModal
-            job={jobQ.data ?? null}
-            loading={jobQ.isLoading}
+            query={jobQ}
             onClose={handleCloseJob}
           />
         )}

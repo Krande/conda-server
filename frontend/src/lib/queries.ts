@@ -1,10 +1,13 @@
 // Typed TanStack Query hooks for the backend API.
 // Mutations invalidate the right keys so UIs update without manual refetches.
 
+import { useState } from "react";
 import {
   useMutation,
   useQuery,
   useQueryClient,
+  type QueryFunction,
+  type QueryKey,
 } from "@tanstack/react-query";
 import {
   about,
@@ -26,7 +29,8 @@ import {
   type SearchResults,
   type UploadResult,
 } from "./api";
-import type { UploadOptions } from "./http";
+import { ApiError, type UploadOptions } from "./http";
+import { jobOutcome } from "./jobs";
 import type {
   ApiTokenCreated,
   AuditEntry,
@@ -55,6 +59,71 @@ export const queryKeys = {
   issueReporting: ["admin", "issue-reporting"] as const,
   issueReportingActivity: ["admin", "issue-reporting", "activity"] as const,
 };
+
+/** How often a job is asked for while its status can't be read. */
+const JOB_ERROR_INTERVAL = 10_000;
+
+export interface JobQuery<Job> {
+  /** The last good answer. */
+  job: Job | null;
+  /** Why the status can't be read now. Null again with the next answer. */
+  error: Error | null;
+  /** False once the server refused to answer (4xx): asking again won't help. */
+  asksAgain: boolean;
+  isLoading: boolean;
+}
+
+/**
+ * Poll a background job until it has ended. One lost answer doesn't end the
+ * polling, only slows it down; a 4xx ends it.
+ */
+function useJob<Job extends ImportJob | MaintenanceJob>({
+  queryKey,
+  queryFn,
+  enabled,
+  interval,
+}: {
+  queryKey: QueryKey;
+  queryFn: QueryFunction<Job>;
+  enabled: boolean;
+  interval: number;
+}): JobQuery<Job> {
+  const query = useQuery<Job>({
+    queryKey,
+    queryFn,
+    enabled,
+    // The next poll is the retry. Retries of its own would come on top of it,
+    // and hold the error back until the last one failed.
+    retry: false,
+    // By default a request made offline waits, without an error to show.
+    networkMode: "always",
+    refetchInterval: ({ state: { data, error } }) => {
+      if (data && jobOutcome(data) !== "running") return false;
+      if (isRefused(error)) return false;
+      return error ? JOB_ERROR_INTERVAL : interval;
+    },
+    refetchIntervalInBackground: false,
+  });
+
+  // Until the first good answer, TanStack Query drops the error each time it
+  // asks again. It is kept here, so that it doesn't blink.
+  const [lastError, setLastError] = useState<Error | null>(null);
+  if (query.error && query.error !== lastError) setLastError(query.error);
+
+  const job = query.data ?? null;
+  let error = query.error;
+  if (job) {
+    // What is known of a job that has ended is final.
+    if (jobOutcome(job) !== "running") error = null;
+  } else if (query.errorUpdateCount > 0) {
+    error ??= lastError;
+  }
+  return { job, error, asksAgain: !isRefused(error), isLoading: query.isLoading };
+}
+
+function isRefused(error: Error | null): boolean {
+  return error instanceof ApiError && error.status >= 400 && error.status < 500;
+}
 
 export function useRecentUploads(limit = 5, enabled = true) {
   return useQuery<RecentUpload[]>({
@@ -224,19 +293,12 @@ export function useBackfillAbout() {
  * request count over a long run.
  */
 export function useBackfillJob(channelName: string, jobId: number | null) {
-  return useQuery<MaintenanceJob>({
-    queryKey: ["backfill-job", channelName, jobId] as const,
+  return useJob<MaintenanceJob>({
+    queryKey: ["backfill-job", channelName, jobId],
     queryFn: ({ signal }) =>
       channels.getBackfillJob(channelName, jobId as number, signal),
     enabled: jobId !== null,
-    refetchInterval: (q) => {
-      const data = q.state.data;
-      if (!data) return 2000;
-      return data.status === "running" || data.status === "pending"
-        ? 2000
-        : false;
-    },
-    refetchIntervalInBackground: false,
+    interval: 2000,
   });
 }
 
@@ -344,21 +406,13 @@ export function useImportJob(
   channelName: string,
   jobId: number | null,
 ) {
-  return useQuery<ImportJob>({
-    queryKey: ["import-job", channelName, jobId] as const,
+  return useJob<ImportJob>({
+    queryKey: ["import-job", channelName, jobId],
     queryFn: ({ signal }) =>
       channels.getImportJob(channelName, jobId as number, signal),
     enabled: jobId !== null,
-    // Poll while the job is in flight; stop once it's terminal. The 1s
-    // cadence is the same as a typical upload progress refresh.
-    refetchInterval: (q) => {
-      const data = q.state.data;
-      if (!data) return 1000;
-      return data.status === "running" || data.status === "pending"
-        ? 1000
-        : false;
-    },
-    refetchIntervalInBackground: false,
+    // The same cadence as a typical upload progress refresh.
+    interval: 1000,
   });
 }
 
