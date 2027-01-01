@@ -17,6 +17,10 @@ the own hosts, for tests.
 Concurrent requests for the same missing or expired object share one fetch
 (see ``_share_fetch``). That holds within a process: several processes may
 each fetch the object once.
+
+When a refresh of cached repodata fails, the cached copy is served at once for
+a while, and then again while one new try runs that no request waits for (see
+``fetch_repodata``). This too is known to one process only.
 """
 
 from __future__ import annotations
@@ -69,6 +73,17 @@ def _package_kind(filename: str) -> str:
     return "other"
 
 
+# Seconds after a failed refresh in which the upstream isn't asked for that file again.
+_REFRESH_PAUSE = 60.0
+
+# Seconds after which a failed refresh no longer counts: a copy that nobody asked
+# for that long is refreshed before it is served, as after any expiry.
+_FAILED_REFRESH_AGE = 3600.0
+
+# Failed refreshes to remember, the latest ones. One that is forgotten costs a
+# request the wait for the upstream, nothing else.
+_MAX_FAILED_REFRESHES = 1000
+
 # Seconds a stopping server gives cancelled fetches to abort their write.
 _SHUTDOWN_GRACE = 5.0
 
@@ -87,6 +102,18 @@ class _Fetch:
 # Fetches in progress by (channel id, storage key, upstream URL).
 _FetchId = tuple[int, str, str]
 _fetches: dict[_FetchId, _Fetch] = {}
+
+
+@dataclass(frozen=True)
+class _FailedRefresh:
+    at: float  # time.monotonic()
+    # Of the copy that is served instead. A copy with another time was stored
+    # since, maybe by another process, and expires as usual.
+    last_modified: float | None
+
+
+# Repodata whose last refresh failed while there was a cached copy, oldest failure first.
+_failed_refreshes: dict[_FetchId, _FailedRefresh] = {}
 
 # For the mirrors' own hosts, and for the other hosts they redirect to.
 _client: httpx.AsyncClient | None = None
@@ -136,6 +163,30 @@ async def shutdown() -> None:
             await client.aclose()
 
 
+def _fetch_in_progress(fetch_id: _FetchId) -> _Fetch | None:
+    fetch = _fetches.get(fetch_id)
+    # Without waiters it has been cancelled; done, it is about to be removed.
+    if fetch is None or not fetch.waiters or fetch.task.done():
+        return None
+    return fetch
+
+
+def _start_fetch(fetch_id: _FetchId, start: Callable[[], Coroutine[None, None, bool]]) -> _Fetch:
+    """Start a fetch. The caller has to count a waiter before it awaits anything."""
+    fetch = _Fetch(asyncio.create_task(start()))
+    _fetches[fetch_id] = fetch
+
+    def _ended(task: asyncio.Task[bool]) -> None:
+        current = _fetches.get(fetch_id)
+        if current is not None and current.task is task:
+            del _fetches[fetch_id]
+        if not task.cancelled():
+            task.exception()  # seen, even if no waiter is left to raise it
+
+    fetch.task.add_done_callback(_ended)
+    return fetch
+
+
 async def _share_fetch(
     fetch_id: _FetchId, start: Callable[[], Coroutine[None, None, bool]]
 ) -> bool:
@@ -149,21 +200,7 @@ async def _share_fetch(
     fills the cache for the client's next try; a request is cancelled when
     the server stops, and then nobody is left to fetch for.
     """
-    fetch = _fetches.get(fetch_id)
-    # Without waiters it has been cancelled; done, it is about to be removed.
-    if fetch is None or not fetch.waiters or fetch.task.done():
-        fetch = _Fetch(asyncio.create_task(start()))
-        _fetches[fetch_id] = fetch
-
-        def _ended(task: asyncio.Task[bool]) -> None:
-            current = _fetches.get(fetch_id)
-            if current is not None and current.task is task:
-                del _fetches[fetch_id]
-            if not task.cancelled():
-                task.exception()  # seen, even if no waiter is left to raise it
-
-        fetch.task.add_done_callback(_ended)
-
+    fetch = _fetch_in_progress(fetch_id) or _start_fetch(fetch_id, start)
     fetch.waiters += 1
     try:
         await asyncio.wait({fetch.task})
@@ -174,6 +211,29 @@ async def _share_fetch(
             # Until the write is aborted.
             await asyncio.wait({fetch.task})
     return fetch.task.result()
+
+
+def _fetch_unwatched(fetch_id: _FetchId, start: Callable[[], Coroutine[None, None, bool]]) -> None:
+    """Start the fetch unless it is in progress, and don't wait for it.
+
+    Requests may still join it. It runs until it ends or ``shutdown`` cancels it.
+    """
+    if _fetch_in_progress(fetch_id) is not None:
+        return
+
+    async def reporting() -> bool:
+        try:
+            return await start()
+        except (UpstreamUnavailable, UpstreamAnswerRefused):
+            raise  # logged where it was raised
+        except Exception as exc:
+            # No request is there to fail with it.
+            log.error("mirror.unwatched_fetch_failed", key=fetch_id[1], error=str(exc))
+            report_exception(exc, kind="mirror", where="mirror fetch")
+            raise
+
+    # A waiter that never leaves: without one the fetch would count as cancelled.
+    _start_fetch(fetch_id, reporting).waiters += 1
 
 
 def _mirror_key(channel: Channel, subdir: str, filename: str) -> str:
@@ -378,8 +438,15 @@ async def fetch_repodata(storage: Storage, channel: Channel, subdir: str, filena
 
     Cache freshness is keyed on the object's ``last_modified`` timestamp.
     When the cached file is older than ``channel.mirror_cache_seconds``, we
-    refetch upstream. When that yields no file, for any of these reasons, and a
-    stale copy is present, we fall back to it (better to serve stale than to fail).
+    refetch upstream. When that yields no file, for any of these reasons or
+    because it couldn't be stored, and a stale copy is present, we fall back to
+    it (better to serve stale than to fail).
+
+    From then on, until a refresh succeeds, no request waits for the upstream
+    while the copy is there: for ``_REFRESH_PAUSE`` seconds after each failure
+    the upstream isn't asked, and the next request after that starts a new try
+    in the background. A failure counts for ``_FAILED_REFRESH_AGE`` seconds; a
+    request after that waits again.
     """
     url = _mirror_url(channel, subdir, filename)
     if url is None:
@@ -387,45 +454,76 @@ async def fetch_repodata(storage: Storage, channel: Channel, subdir: str, filena
     key = _mirror_key(channel, subdir, filename)
     channel_name, cache_seconds = channel.name, channel.mirror_cache_seconds
 
-    if _is_fresh(await storage.head(key), cache_seconds):
+    meta = await storage.head(key)
+    if _is_fresh(meta, cache_seconds):
         MIRROR_CACHE_HITS.labels(channel=channel_name, kind="repodata").inc()
         return True
-    return await _share_fetch(
-        (channel.id, key, url),
-        lambda: _refresh_repodata(storage, channel_name, url, key, filename, cache_seconds),
-    )
+
+    fetch_id = (channel.id, key, url)
+
+    def refresh() -> Coroutine[None, None, bool]:
+        return _refresh_repodata(storage, channel_name, fetch_id, filename, cache_seconds)
+
+    failed = _failed_refreshes.get(fetch_id)
+    if failed is None or meta is None or meta.last_modified != failed.last_modified:
+        return await _share_fetch(fetch_id, refresh)
+    age = time.monotonic() - failed.at
+    if age >= _FAILED_REFRESH_AGE:
+        return await _share_fetch(fetch_id, refresh)
+    if age >= _REFRESH_PAUSE:
+        _fetch_unwatched(fetch_id, refresh)
+    MIRROR_CACHE_HITS.labels(channel=channel_name, kind="repodata").inc()
+    return True
 
 
 async def _refresh_repodata(
-    storage: Storage, channel_name: str, url: str, key: str, filename: str, cache_seconds: int
+    storage: Storage, channel_name: str, fetch_id: _FetchId, filename: str, cache_seconds: int
 ) -> bool:
+    _, key, url = fetch_id
     # A fetch may have ended between the caller's look at the cache and now.
     meta = await storage.head(key)
     if _is_fresh(meta, cache_seconds):
         return True
 
+    def count(result: str) -> None:
+        MIRROR_UPSTREAM_FETCHES.labels(channel=channel_name, kind="repodata", result=result).inc()
+
+    async def fell_back() -> bool:
+        if meta is None:
+            return False
+        _remember_failed_refresh(fetch_id, meta)
+        if await storage.head(key) is None:  # removed while the upstream was asked
+            return False
+        count("stale_fallback")
+        log.info("mirror.repodata_stale_fallback", channel=channel_name, key=key)
+        return True
+
     try:
         written = await _stream_upstream_to_storage(url, storage, key, filename)
-    except (UpstreamUnavailable, UpstreamAnswerRefused):
-        if meta is None:
-            MIRROR_UPSTREAM_FETCHES.labels(
-                channel=channel_name, kind="repodata", result="failure"
-            ).inc()
-            raise
-        written = None
-    if written is None:
-        if meta is not None:
-            MIRROR_UPSTREAM_FETCHES.labels(
-                channel=channel_name, kind="repodata", result="stale_fallback"
-            ).inc()
-            log.info("mirror.repodata_stale_fallback", channel=channel_name, key=key)
+    except Exception as exc:
+        from_upstream = isinstance(exc, (UpstreamUnavailable, UpstreamAnswerRefused))
+        if await fell_back():
+            if not from_upstream:  # no request fails that would show it in the log
+                log.error("mirror.repodata_store_failed", key=key, error=str(exc))
             return True
-        MIRROR_UPSTREAM_FETCHES.labels(
-            channel=channel_name, kind="repodata", result="failure"
-        ).inc()
+        if from_upstream:
+            count("failure")
+        raise
+    if written is None:
+        if await fell_back():
+            return True
+        count("failure")
         return False
 
-    MIRROR_UPSTREAM_FETCHES.labels(channel=channel_name, kind="repodata", result="success").inc()
+    _failed_refreshes.pop(fetch_id, None)
+    count("success")
     MIRROR_UPSTREAM_BYTES.labels(channel=channel_name, kind="repodata").inc(written)
     log.info("mirror.repodata_refreshed", channel=channel_name, key=key, size=written)
     return True
+
+
+def _remember_failed_refresh(fetch_id: _FetchId, copy: ObjectMeta) -> None:
+    _failed_refreshes.pop(fetch_id, None)  # to the end of the order
+    _failed_refreshes[fetch_id] = _FailedRefresh(time.monotonic(), copy.last_modified)
+    while len(_failed_refreshes) > _MAX_FAILED_REFRESHES:
+        del _failed_refreshes[next(iter(_failed_refreshes))]
