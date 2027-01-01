@@ -250,6 +250,35 @@ One day is well past any legitimate import duration. The app does **not**
 look for multiparts left by an earlier process — the bucket-level rule is
 a one-time config that survives pod restarts.
 
+## When a mirror's upstream is away
+
+A mirror channel refreshes a cached index file (`repodata.json` and the like)
+once it is older than the channel's cache time, 15 minutes by default. If that
+fails, clients keep getting the file from the last refresh that worked. Every
+cause is treated alike: a timeout, a full disk on this server, a file that has
+grown too large or was deleted upstream, or an error status.
+
+- The first request after the expiry, and those that arrive while it waits, can
+  be held up: for up to 30 seconds if the upstream doesn't accept connections,
+  and 120 seconds if it accepts them and then sends nothing.
+- After that, no request waits. The upstream is left alone for 60 seconds for
+  this file; the next request then starts a new try in the background and gets
+  the cached copy at once. Once a try succeeds, clients get the new file. If
+  nobody asks for the file for an hour after a failure, the next request waits
+  for the upstream again.
+- Each server process keeps track of this for itself, and forgets it when it
+  restarts.
+- A file without a cached copy is asked for on every request, and the client
+  gets a 502 while the upstream is away.
+
+Each failed refresh of a cached file counts as `result="stale_fallback"` in
+`conda_server_mirror_upstream_fetches_total`. The chart's alert
+`CondaServerMirrorUpstreamErrorRate` (with `metricsAlerts.enabled`) fires when
+more than a quarter of a channel's index refreshes keep failing like this for
+about 10 minutes; a single failure doesn't raise it. It sees only what clients
+ask for: a mirror whose index is asked for less than every 8 minutes or so may
+raise none.
+
 ## Space used by mirror channels
 
 A mirror channel keeps every package it has fetched. To limit that, set a
@@ -261,6 +290,13 @@ default).
 - Once a day, and at startup, the API deletes the packages and index shards
   that were fetched longer ago than that. It goes by when a file was fetched,
   not by when it was last used; what is needed again is fetched again.
+- A change of the retention holds at once, also for a clean-up that is running:
+  it goes on with the new number, or ends if packages are now kept for good.
+- If files can't be deleted, the log has `mirror.prune_file_failed` for each
+  and `mirror.prune_failed` for the channel, which is also
+  [reported](#issue-reporting), once per clean-up. The next one then comes
+  after an hour instead of a day, or after
+  `CONDA_SERVER_CLEANUP__INTERVAL_SECONDS` if that is longer.
 - A package that the upstream has removed in the meantime can't be fetched
   again. Keep packages for good if the mirror is also your archive.
 - A channel whose storage prefix overlaps another channel's is skipped, with
