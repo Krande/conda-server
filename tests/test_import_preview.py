@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -116,12 +117,14 @@ async def _until(condition) -> None:
             await asyncio.sleep(0.01)
 
 
-def _is_gone(pid: int) -> bool:
+def _has_ended(pid: int) -> bool:
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        # The second one if it goes between the opening and the reading.
         return True
-    return False
+    # Without an init process that collects it, it stays as a zombie.
+    return ") Z " in stat
 
 
 # --- the result ------------------------------------------------------------
@@ -498,22 +501,19 @@ async def test_process_ends_with_a_killed_server(tmp_path):
     )
     pid = int(await process.stdout.readline())
 
-    def ended() -> bool:
-        # Without an init process that collects it, it stays as a zombie.
-        return _is_gone(pid) or ") Z " in Path(f"/proc/{pid}/stat").read_text()
-
     try:
         await asyncio.sleep(0.5)
-        assert not ended()
+        assert not _has_ended(pid)
         process.kill()
         await process.wait()
-        await _until(ended)
+        await _until(lambda: _has_ended(pid))
     finally:
         if process.returncode is None:
             process.kill()
             await process.wait()
-        if not ended():
-            os.kill(pid, signal.SIGKILL)
+        if not _has_ended(pid):
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
 
 
 # --- one at a time ---------------------------------------------------------
