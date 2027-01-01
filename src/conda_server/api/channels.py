@@ -56,7 +56,7 @@ from conda_server.channel_storage import (
 from conda_server.config import get_settings
 from conda_server.db import SessionDep, get_sessionmaker
 from conda_server.issue_report import report_exception
-from conda_server.jobs import _live_job
+from conda_server.jobs import _live_job, error_text
 from conda_server.logging import get_logger
 from conda_server.metrics import PACKAGE_DELETES
 from conda_server.models import (
@@ -1065,7 +1065,7 @@ async def _run_about_backfill(*, job_id: int, channel_id: int, channel_name: str
             j = await _live_job(session, MaintenanceJob, job_id, channel_name)
             if j is not None:
                 j.status = "failed"
-                j.error = str(exc)
+                j.error = error_text(exc)
                 j.finished_at = _dt.datetime.now(_dt.UTC)
                 await session.commit()
 

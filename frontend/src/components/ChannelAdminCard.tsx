@@ -1,9 +1,12 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { JobStatusError } from "./JobStatusError";
 import { Button } from "./ui/Button";
 import { Card, CardBody, CardHeader } from "./ui/Card";
 import { ErrorState } from "./ui/EmptyState";
 import { Input } from "./ui/Input";
+import type { MaintenanceJob } from "@/lib/api";
+import { NO_REASON, jobOutcome, type JobOutcome } from "@/lib/jobs";
 import {
   useBackfillAbout,
   useBackfillJob,
@@ -129,14 +132,16 @@ function BackfillAboutSection({
 }) {
   const start = useBackfillAbout();
   const [jobId, setJobId] = useState<number | null>(null);
-  const job = useBackfillJob(channelName, jobId);
+  const query = useBackfillJob(channelName, jobId);
+  const { job, asksAgain } = query;
 
   // Mirror channels proxy an upstream and never store version rows, so
   // there is nothing local to read metadata out of.
   if (mirror) return null;
 
-  const running =
-    job.data?.status === "running" || job.data?.status === "pending";
+  // Once the status is refused, a new start is the way to go on: the server
+  // itself refuses a second one while the first runs.
+  const running = job !== null && jobOutcome(job) === "running" && asksAgain;
   const upToDate = start.data?.status === "up-to-date";
 
   const handleStart = async () => {
@@ -173,33 +178,56 @@ function BackfillAboutSection({
         </div>
       )}
 
-      {job.data && (
-        <div className="space-y-1 rounded border border-brand-300 bg-brand-50 px-3 py-2 text-xs text-brand-900 dark:border-brand-700/60 dark:bg-brand-500/10 dark:text-brand-200">
-          <div>
-            {running ? "Reading archives" : "Finished"}:{" "}
-            <strong>
-              {job.data.completed_count}
-              {job.data.total_count > 0 && ` / ${job.data.total_count}`}
-            </strong>{" "}
-            inspected, <strong>{job.data.with_metadata_count}</strong> with metadata
-            {job.data.failed_count > 0 && (
-              <>
-                , <strong>{job.data.failed_count}</strong> unreadable
-              </>
-            )}
-            .
-          </div>
-          {job.data.status === "failed" && job.data.error && (
-            <div className="text-red-700 dark:text-red-300">{job.data.error}</div>
-          )}
-          {job.data.status === "completed" && job.data.error && (
-            <div>{job.data.error}</div>
-          )}
-        </div>
-      )}
+      {job && <BackfillResult job={job} asksAgain={asksAgain} />}
 
       {start.error && <ErrorState error={start.error} />}
-      {job.error && <ErrorState error={job.error} />}
+      <JobStatusError query={query} />
+    </div>
+  );
+}
+
+const BOX_NEUTRAL =
+  "border-brand-300 bg-brand-50 text-brand-900 dark:border-brand-700/60 dark:bg-brand-500/10 dark:text-brand-200";
+
+const BACKFILL_BOX: Record<JobOutcome, string> = {
+  running: BOX_NEUTRAL,
+  succeeded: BOX_NEUTRAL,
+  partial:
+    "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200",
+  failed:
+    "border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300",
+};
+
+const BACKFILL_LABEL: Record<JobOutcome, string> = {
+  running: "Reading archives",
+  succeeded: "Finished",
+  partial: "Finished with unreadable archives",
+  failed: "Failed",
+};
+
+/** How far a backfill is, or how it went. */
+function BackfillResult({ job, asksAgain }: { job: MaintenanceJob; asksAgain: boolean }) {
+  const outcome = jobOutcome(job);
+  return (
+    <div className={`space-y-1 rounded border px-3 py-2 text-xs ${BACKFILL_BOX[outcome]}`}>
+      <div>
+        {asksAgain ? BACKFILL_LABEL[outcome] : "Last known"}:{" "}
+        <strong>
+          {job.completed_count}
+          {job.total_count > 0 && ` / ${job.total_count}`}
+        </strong>{" "}
+        inspected, <strong>{job.with_metadata_count}</strong> with metadata
+        {job.failed_count > 0 && (
+          <>
+            , <strong>{job.failed_count}</strong> unreadable
+          </>
+        )}
+        .
+      </div>
+      {outcome === "failed" && job.status === "completed" && (
+        <div>No archive could be read.</div>
+      )}
+      {(job.error || job.status === "failed") && <div>{job.error || NO_REASON}</div>}
     </div>
   );
 }

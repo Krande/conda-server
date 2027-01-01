@@ -19,7 +19,7 @@ from conda_server.config import get_settings
 from conda_server.db import get_sessionmaker
 from conda_server.indexer import apply_about
 from conda_server.issue_report import report_exception
-from conda_server.jobs import _live_job
+from conda_server.jobs import _live_job, error_text
 from conda_server.logging import get_logger
 from conda_server.metrics import UPLOAD_BYTES, UPLOADS_TOTAL
 from conda_server.mirror_listing import parse_conda_filename
@@ -161,7 +161,7 @@ async def _run_import_job(
                 if not isinstance(exc, ValueError):
                     report_exception(exc, kind="import", where="import package")
                 entry.setdefault("status", "error")
-                entry["error"] = str(exc)
+                entry["error"] = error_text(exc)
                 await _record_progress(entry=entry, ok=False, written=0)
 
     try:
@@ -174,7 +174,7 @@ async def _run_import_job(
             outcome = await run_reindex_by_name(channel_name, get_storage())
         except Exception as exc:
             raise _ImportReindexFailed(
-                f"packages stored but reindex failed: {exc}; run reindex"
+                f"packages stored but reindex failed: {error_text(exc)}; run reindex"
             ) from exc
         if outcome is None:
             log.info("import.channel_deleted", job_id=job_id, channel=channel_name)
@@ -207,13 +207,9 @@ async def _run_import_job(
             j = await _live_job(s, ImportJob, job_id, channel_name)
             if j is not None:
                 j.status = "failed"
-                j.error = str(exc)[:_JOB_ERROR_MAX]
+                j.error = error_text(exc)
                 j.finished_at = _dt.datetime.now(_dt.UTC)
                 await s.commit()
-
-
-#: Length of ``ImportJob.error``.
-_JOB_ERROR_MAX = 2048
 
 
 class _ImportReindexFailed(Exception):
@@ -272,12 +268,12 @@ async def _import_one_package(
                             raise ValueError("request exceeds aggregate upload limit")
                         tmp.write(chunk)
         except httpx.HTTPError as exc:
-            raise ValueError(f"upstream fetch failed: {exc}") from exc
+            raise ValueError(f"upstream fetch failed: {error_text(exc)}") from exc
 
         try:
             index = rattler.IndexJson.from_package_archive(tmp_path)
         except Exception as exc:
-            raise ValueError(f"cannot parse archive: {exc}") from exc
+            raise ValueError(f"cannot parse archive: {error_text(exc)}") from exc
 
         # Validate the archive's metadata matches what the operator
         # asked for — protects against typo'd or malicious filenames.
