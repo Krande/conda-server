@@ -8,10 +8,12 @@ so tests can substitute in-memory or fake implementations.
 from __future__ import annotations
 
 import asyncio
+import random
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
+from itertools import batched
 from typing import Any
 
 import obstore
@@ -21,6 +23,15 @@ from conda_server.config import StorageSettings, resolve_path
 from conda_server.logging import get_logger
 
 log = get_logger(__name__)
+
+#: Most objects :meth:`Storage.delete_prefix` deletes at once. A caller that
+#: loses its right to delete still deletes the one batch already under way,
+#: so this stays well below the 1000 that one S3 request takes.
+DELETE_BATCH = 250
+
+#: Failures in a row after which :meth:`Storage.delete_prefix` stops trying
+#: objects one by one. Each may already be the end of the backend's own retries.
+DELETE_FAILURES_IN_A_ROW = 10
 
 
 @dataclass(frozen=True)
@@ -56,6 +67,9 @@ class StagedObject(ABC):
 
 class Storage(ABC):
     """Abstract object storage."""
+
+    #: Whether names that differ only in case may mean the same object.
+    names_ignore_case = False
 
     @abstractmethod
     async def put(self, key: str, data: bytes, content_type: str | None = None) -> None: ...
@@ -145,52 +159,78 @@ class Storage(ABC):
     @abstractmethod
     async def delete(self, key: str) -> None: ...
 
+    async def delete_many(self, keys: Sequence[str]) -> None:
+        """Delete all of ``keys``, in any order.
+
+        If this raises or is cancelled, each of them may or may not be gone.
+        """
+        for key in keys:
+            await self.delete(key)
+
     async def delete_prefix(
-        self, prefix: str, *, may_delete: Callable[[str], Awaitable[bool]] | None = None
+        self,
+        prefix: str,
+        *,
+        may_delete: Callable[[Sequence[str]], Awaitable[Sequence[str]]] | None = None,
     ) -> int:
         """Remove every object under ``prefix``. Returns the count deleted.
 
-        ``may_delete`` is asked about each key right before it is deleted;
-        the key is kept if it returns False, and an exception from it
-        stops the whole wipe.
+        ``may_delete`` is given the keys of each batch right before they are
+        deleted and returns those that may go. An exception from it stops
+        everything.
 
-        Default implementation enumerates via ``list`` and calls ``delete``
-        on each key. Backends with a native bulk-delete API (S3's
-        DeleteObjects, etc.) can override for ~50x throughput on large
-        channels.
-
-        A key that is already gone (a stale directory marker, a racing
-        concurrent delete) counts as deleted. Any other per-key failure
-        (transient 503) is logged and skipped so the rest still goes, and
-        raises ``RuntimeError`` at the end: the prefix is not empty yet.
+        A batch that fails doesn't tell which of its objects are left. The
+        other batches still go, then the prefix is listed again and what is
+        left is deleted one by one. An object that fails then too is logged
+        with its reason and skipped; after ``DELETE_FAILURES_IN_A_ROW`` the
+        storage is taken to refuse everything, and the rest isn't tried. If
+        anything is left, ``RuntimeError`` is raised at the end. An object
+        that is already gone counts as deleted.
         """
-        import logging
+        attempted = 0
+        batch_failed = False
+        for batch in batched([meta.key async for meta in self.list(prefix)], DELETE_BATCH):
+            keys = batch if may_delete is None else await may_delete(batch)
+            if not keys:
+                continue
+            attempted += len(keys)
+            try:
+                await self.delete_many(keys)
+            except Exception as exc:
+                batch_failed = True
+                log.warning(
+                    "storage.delete_batch_failed", prefix=prefix, keys=len(keys), error=str(exc)
+                )
+        if not batch_failed:
+            return attempted
 
-        log = logging.getLogger(__name__)
-        deleted = 0
-        failed = 0
-        async for meta in self.list(prefix):
-            if may_delete is not None and not await may_delete(meta.key):
+        remaining = [meta.key async for meta in self.list(prefix)]
+        # In a fixed order, the same few undeletable objects at the front
+        # would keep every later run from reaching the ones behind them.
+        random.shuffle(remaining)
+        failed = in_a_row = 0
+        for key in remaining:
+            if may_delete is not None and not await may_delete([key]):
                 continue
             try:
-                await self.delete(meta.key)
-                deleted += 1
+                await self.delete(key)
             except FileNotFoundError:
-                # Already gone — count as success.
-                deleted += 1
-            except Exception:
+                pass
+            except Exception as exc:
                 failed += 1
-                log.warning(
-                    "delete_prefix: skipped key=%r under prefix=%r",
-                    meta.key,
-                    prefix,
-                    exc_info=True,
-                )
+                in_a_row += 1
+                log.warning("storage.delete_failed", key=key, prefix=prefix, error=str(exc))
+                if in_a_row == DELETE_FAILURES_IN_A_ROW:
+                    raise RuntimeError(
+                        f"deleting under {prefix!r} was given up after {in_a_row} failures in a row"
+                    ) from None
+                continue
+            in_a_row = 0
         if failed:
             raise RuntimeError(
-                f"{failed} of {deleted + failed} objects under {prefix!r} could not be deleted"
+                f"{failed} of {attempted} objects under {prefix!r} could not be deleted"
             )
-        return deleted
+        return attempted
 
     @abstractmethod
     def list(self, prefix: str = "") -> AsyncIterator[ObjectMeta]: ...
@@ -267,6 +307,9 @@ class ObstoreStorage(Storage):
     def __init__(self, store: ObjectStore, *, supports_signing: bool) -> None:
         self._store = store
         self._supports_signing = supports_signing
+        # A local directory may be on a case-insensitive file system, where
+        # ``A`` and ``a`` are the same place. Object stores tell them apart.
+        self.names_ignore_case = isinstance(store, LocalStore)
 
     async def put(self, key: str, data: bytes, content_type: str | None = None) -> None:
         # obstore handles content-type via extension; explicit override not wired yet.
@@ -333,6 +376,11 @@ class ObstoreStorage(Storage):
 
     async def delete(self, key: str) -> None:
         await obstore.delete_async(self._store, key)
+
+    async def delete_many(self, keys: Sequence[str]) -> None:
+        # S3 and Azure take many keys in one request. For the others obstore
+        # deletes one by one, several at a time, and stops at the first error.
+        await obstore.delete_async(self._store, keys)
 
     async def list(self, prefix: str = "") -> AsyncIterator[ObjectMeta]:
         stream = obstore.list(self._store, prefix=prefix or None)
@@ -441,6 +489,19 @@ def get_storage() -> Storage:
     if _storage is None:
         _storage = build_storage(get_settings().storage)
     return _storage
+
+
+def names_ignore_case() -> bool:
+    """:attr:`Storage.names_ignore_case` of the configured storage.
+
+    Doesn't open a storage that isn't open yet: comparing names must also
+    work while that fails.
+    """
+    from conda_server.config import get_settings
+
+    if _storage is not None:
+        return _storage.names_ignore_case
+    return get_settings().storage.backend == "local"
 
 
 def reset_storage() -> None:
