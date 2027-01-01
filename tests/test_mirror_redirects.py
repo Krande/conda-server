@@ -22,7 +22,8 @@ from conda_server.db import get_sessionmaker
 from conda_server.models import Channel
 from conda_server.storage import LocalStore, ObstoreStorage
 from conda_server.upstream_client import get_upstream_client
-from tests.test_upstream_addresses import PUBLIC, _LocalServer, _Network
+from tests.conftest import LocalServer
+from tests.test_upstream_addresses import PUBLIC, _Network
 from tests.test_upstream_limits import KIB, MIB, Body
 
 PRIVATE = "10.0.0.1"
@@ -43,7 +44,7 @@ REQUESTS = [
 every_request = pytest.mark.parametrize(("method", "path"), REQUESTS)
 
 
-class _KeepAliveServer(_LocalServer):
+class _KeepAliveServer(LocalServer):
     """Leaves connections open, and counts them."""
 
     def __init__(self) -> None:

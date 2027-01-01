@@ -7,8 +7,7 @@ tests see whether a request reached it, whichever HTTP client sent it.
 from __future__ import annotations
 
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import httpcore
 import httpx
@@ -20,11 +19,11 @@ from pydantic import ValidationError
 from conda_server import import_job, upstream_client
 from conda_server import storage as storage_module
 from conda_server.api import upstream as upstream_api
-from conda_server.config import Settings, UpstreamSettings, get_settings
+from conda_server.config import Settings
 from conda_server.db import get_sessionmaker
 from conda_server.models import Channel
 from conda_server.upstream_client import UpstreamNotAllowed, get_upstream_client
-from tests.conftest import make_session_cookie
+from tests.conftest import LocalServer, make_session_cookie
 from tests.test_upstream import (
     _await_import_jobs,
     _msgpack_zst,
@@ -39,60 +38,24 @@ PUBLIC = "11.0.0.1"
 PUBLIC_V6 = "2600::1"
 
 
-class _LocalServer:
-    """HTTP server on 127.0.0.1 that records the paths it is asked for."""
-
-    def __init__(self) -> None:
-        self.objects: dict[str, bytes] = {}
-        self.redirects: dict[str, str] = {}
-        self.requests: list[str] = []
-        outer = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                outer.requests.append(self.path)
-                body = outer.objects.get(self.path, b"")
-                if self.path in outer.redirects:
-                    self.send_response(302)
-                    self.send_header("Location", outer.redirects[self.path])
-                else:
-                    self.send_response(200 if self.path in outer.objects else 404)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                if self.command == "GET":
-                    self.wfile.write(body)
-
-            do_HEAD = do_GET
-
-            def log_message(self, *args: object) -> None:
-                pass
-
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self._httpd.server_port
-        threading.Thread(target=self._httpd.serve_forever, args=(0.01,), daemon=True).start()
-
-    def close(self) -> None:
-        self._httpd.shutdown()
-        self._httpd.server_close()
-
-
-@pytest.fixture
-def local_server():
-    server = _LocalServer()
-    yield server
-    server.close()
-
-
 class _Network:
     """Stubbed names, and connections that all end at 127.0.0.1."""
 
-    def __init__(self) -> None:
+    def __init__(self, log: Path | None = None) -> None:
         # Successive answers for a name; the last one is repeated.
         self.names: dict[str, list[list[str]]] = {}
         self.lookups: list[str] = []
-        self.connected: list[str] = []
+        self._connected: list[str] = []
+        # Where the process of a preview writes its connections.
+        self.log = log
         self.unreachable: set[str] = set()
         self._backend = httpcore.AnyIOBackend()
+
+    @property
+    def connected(self) -> list[str]:
+        if self.log is None or not self.log.exists():
+            return self._connected
+        return self._connected + self.log.read_text().split()
 
     async def resolve(self, host: str, port: int) -> list[str]:
         self.lookups.append(host)
@@ -100,27 +63,19 @@ class _Network:
         return answers.pop(0) if len(answers) > 1 else answers[0]
 
     async def connect_tcp(self, host, port, *args):
-        self.connected.append(host)
+        self._connected.append(host)
         if host in self.unreachable:
             raise httpcore.ConnectError("unreachable")
         return await self._backend.connect_tcp("127.0.0.1", port, *args)
 
 
 @pytest.fixture
-def network(monkeypatch):
-    net = _Network()
+def network(monkeypatch, preview_patches, tmp_path):
+    net = _Network(tmp_path / "connected")
+    preview_patches["names"], preview_patches["connected"] = net.names, str(net.log)
     monkeypatch.setattr(upstream_client, "_resolve", net.resolve)
     monkeypatch.setattr(httpcore, "AnyIOBackend", lambda: net)
     return net
-
-
-@pytest.fixture
-def allow(monkeypatch):
-    def _allow(*entries: str) -> None:
-        checked = UpstreamSettings(allowed_internal=list(entries))
-        monkeypatch.setattr(get_settings(), "upstream", checked)
-
-    return _allow
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -416,7 +371,7 @@ def _repodata(packages: dict[str, dict]) -> bytes:
     return json.dumps({"packages": {}, "packages.conda": packages}).encode()
 
 
-def _serve_sharded(server: _LocalServer) -> None:
+def _serve_sharded(server: LocalServer) -> None:
     shards = {
         "demo": _shard_for(
             "demo",
@@ -431,7 +386,7 @@ def _serve_sharded(server: _LocalServer) -> None:
         server.objects[f"/c/linux-64/{digest}.msgpack.zst"] = shard
 
 
-def _serve_monolithic(server: _LocalServer) -> None:
+def _serve_monolithic(server: LocalServer) -> None:
     def record(name: str, version: str, depends: list[str]) -> dict:
         return {
             "name": name,

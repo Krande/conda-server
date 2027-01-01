@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from unittest.mock import patch
 
 import httpx
@@ -802,38 +803,26 @@ async def test_import_requires_writer(app, client, stub_upstream):
     assert resp.status_code == 403
 
 
-def _stub_record(
-    name: str,
-    version: str,
-    build: str,
-    subdir: str,
-    size: int = 1234,
-    depends: list[str] | None = None,
-):
-    """Mimic rattler.RepoDataRecord enough for the preview categorizer."""
-
-    class _Stub:
-        pass
-
-    s = _Stub()
-
-    class _Name:
-        def __init__(self, n: str):
-            self.source = n
-            self.normalized = n.lower()
-
-    s.name = _Name(name)
-    s.version = version  # str(_) just returns the string
-    s.build = rattler.BuildString(build)
-    s.subdir = subdir
-    s.file_name = f"{name}-{version}-{build}.conda"
-    s.size = size
-    s.depends = depends or []
-    return s
+def _serve_records(server, records: list[tuple[str, str, str, int, list[str]]]) -> None:
+    """Serve a channel with these linux-64 packages."""
+    packages = {
+        f"{name}-{version}-{build}.conda": {
+            "name": name,
+            "version": version,
+            "build": build,
+            "build_number": 0,
+            "subdir": "linux-64",
+            "size": size,
+            "depends": depends,
+        }
+        for name, version, build, size, depends in records
+    }
+    server.objects["/linux-64/repodata.json"] = json.dumps({"packages.conda": packages}).encode()
+    server.objects["/noarch/repodata.json"] = b'{"packages.conda": {}}'
 
 
 @pytest.mark.asyncio
-async def test_preview_categorizes_closure(app, client, tmp_path):
+async def test_preview_categorizes_closure(app, client, local_server, allow):
     user = await _seed_user(role="admin")
     ch = await _seed_channel("prev", owner=user)
     cookie = make_session_cookie(user.subject)
@@ -856,27 +845,26 @@ async def test_preview_categorizes_closure(app, client, tmp_path):
         )
         await session.commit()
 
-    closure = [
-        _stub_record("xtensor", "0.27.1", "h171cf75_0", "linux-64", size=225468),
-        _stub_record("xtl", "0.8.2", "h171cf75_0", "linux-64", size=87593),
-        _stub_record("libgcc", "15.2.0", "he0feb66_18", "linux-64", size=1041788),
-        _stub_record("libstdcxx", "15.2.0", "h934c35e_18", "linux-64", size=5852330),
-    ]
-
-    async def fake_solve(*args, **kwargs):
-        return closure
-
-    with patch("conda_server.api.channel_imports.rattler.solve", side_effect=fake_solve):
-        resp = await client.post(
-            "/api/channels/prev/import/preview",
-            json={
-                "upstream_url": "https://up.example",
-                "packages": [
-                    {"subdir": "linux-64", "filename": "xtensor-0.27.1-h171cf75_0.conda"},
-                ],
-            },
-            cookies={"session": cookie},
-        )
+    allow("127.0.0.1")
+    _serve_records(
+        local_server,
+        [
+            ("xtensor", "0.27.1", "h171cf75_0", 225468, ["xtl", "libgcc", "libstdcxx"]),
+            ("xtl", "0.8.2", "h171cf75_0", 87593, []),
+            ("libgcc", "15.2.0", "he0feb66_18", 1041788, []),
+            ("libstdcxx", "15.2.0", "h934c35e_18", 5852330, ["libgcc"]),
+        ],
+    )
+    resp = await client.post(
+        "/api/channels/prev/import/preview",
+        json={
+            "upstream_url": f"http://127.0.0.1:{local_server.port}",
+            "packages": [
+                {"subdir": "linux-64", "filename": "xtensor-0.27.1-h171cf75_0.conda"},
+            ],
+        },
+        cookies={"session": cookie},
+    )
     assert resp.status_code == 200, resp.text
     body = resp.json()
     direct = [p["filename"] for p in body["direct_requested"]]
@@ -894,25 +882,24 @@ async def test_preview_categorizes_closure(app, client, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_preview_surfaces_solver_error(app, client):
+async def test_preview_surfaces_solver_error(app, client, local_server, allow):
     user = await _seed_user(role="admin")
     await _seed_channel("solverr", owner=user)
     cookie = make_session_cookie(user.subject)
 
-    async def boom(*args, **kwargs):
-        raise RuntimeError("xtensor ==9.99 cannot be installed: no candidates")
-
-    with patch("conda_server.api.channel_imports.rattler.solve", side_effect=boom):
-        resp = await client.post(
-            "/api/channels/solverr/import/preview",
-            json={
-                "upstream_url": "https://up.example",
-                "packages": [
-                    {"subdir": "linux-64", "filename": "xtensor-9.99-h0_0.conda"},
-                ],
-            },
-            cookies={"session": cookie},
-        )
+    allow("127.0.0.1")
+    _serve_records(
+        local_server,
+        [("xtensor", "9.99", "h0_0", 1, ["xtl"]), ("xtl", "0.8.2", "h0_0", 1, ["missing"])],
+    )
+    resp = await client.post(
+        "/api/channels/solverr/import/preview",
+        json={
+            "upstream_url": f"http://127.0.0.1:{local_server.port}",
+            "packages": [{"subdir": "linux-64", "filename": "xtensor-9.99-h0_0.conda"}],
+        },
+        cookies={"session": cookie},
+    )
     assert resp.status_code == 422
     assert "no candidates" in resp.json()["detail"]
 
