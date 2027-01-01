@@ -229,6 +229,12 @@ def get_settings() -> Settings:
     return _settings
 
 
+def set_settings(settings: Settings) -> None:
+    """Use ``settings`` instead of loading them."""
+    global _settings
+    _settings = settings
+
+
 def reset_settings() -> None:
     global _settings
     _settings = None

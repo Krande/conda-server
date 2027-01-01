@@ -22,7 +22,14 @@ import pytest_asyncio
 import zstandard
 from sqlalchemy import func, select
 
-from conda_server import import_job, mirror, upstream_client, versions
+from conda_server import (
+    import_job,
+    import_preview,
+    import_preview_process,
+    mirror,
+    upstream_client,
+    versions,
+)
 from conda_server import upstream_limits as limits
 from conda_server.api import upstream as upstream_api
 from conda_server.config import get_settings
@@ -76,6 +83,8 @@ class Upstream:
         self.pauses: dict[str, float] = {}
         self.requests: list[httpx.Request] = []
         self.bodies: dict[str, Body] = {}
+        # The same files for the process of a preview, over the network.
+        self.local_url = ""
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -90,6 +99,24 @@ class Upstream:
     def paths(self) -> list[str]:
         return [request.url.path for request in self.requests]
 
+    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Answer one request on a connection, for a client in another process."""
+        writer.transport.set_write_buffer_limits(0)
+        with suppress(ConnectionError):
+            method, path, _ = (await reader.readline()).decode().split()
+            headers = []
+            while (line := (await reader.readline()).strip()) != b"":
+                name, value = line.split(b":", 1)
+                headers.append((name, value.strip()))
+            resp = self.respond(httpx.Request(method, f"{URL}{path}", headers=headers))
+            head = [f"HTTP/1.1 {resp.status_code} x", "Connection: close"]
+            head += [f"{name}: {value}" for name, value in resp.headers.items()]
+            writer.write("\r\n".join([*head, "", ""]).encode())
+            async for part in resp.stream:
+                writer.write(part)
+                await writer.drain()
+        writer.close()
+
     def serve_shards(self, shards: dict[str, bytes], base: str = "") -> dict[str, str]:
         """Serve an index and its shards. Returns the shards' paths by package."""
         self.files[INDEX], by_hash = _shards_index(shards, base)
@@ -102,14 +129,20 @@ class Upstream:
 
 
 @pytest_asyncio.fixture
-async def upstream(app, tmp_path, monkeypatch, local_storage):
+async def upstream(app, tmp_path, monkeypatch, local_storage, preview_patches, allow):
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
     (tmp_path / "tmp").mkdir()
     upstream_api._shards_cache.clear()
     stub = Upstream()
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(stub.respond), follow_redirects=True
-    ) as http:
+    allow("127.0.0.1")
+    server = await asyncio.start_server(stub.serve, "127.0.0.1", 0)
+    stub.local_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    async with (
+        server,
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(stub.respond), follow_redirects=True
+        ) as http,
+    ):
         upstream_client.set_upstream_client(http)
         mirror.set_http_client(http)
         yield stub
@@ -122,6 +155,7 @@ async def upstream(app, tmp_path, monkeypatch, local_storage):
 async def signed_in(client, upstream):
     await _seed_channel("target", owner=await _seed_user())
     client.cookies.set("session", make_session_cookie("u-user"))
+    client.preview_url = upstream.local_url
     return client
 
 
@@ -153,10 +187,25 @@ async def _preview(client) -> httpx.Response:
     return await client.post(
         "/api/channels/target/import/preview",
         json={
-            "upstream_url": URL,
+            "upstream_url": client.preview_url,
             "packages": [{"subdir": "linux-64", "filename": "demo-1.0-0.conda"}],
         },
     )
+
+
+async def _preview_here(client) -> httpx.Response:
+    """A preview that does its process's work in this one.
+
+    What was read of an answer can be told exactly here, and memory measured.
+    Over a network, some of what nobody reads is still on its way.
+    """
+
+    async def run(_url, solves, _directory) -> import_preview._Answer:
+        request = {"url": URL, "solves": solves, "memory_bytes": None}
+        return import_preview._Answer(**await import_preview_process.solve(request))
+
+    with patch.object(import_preview, "_run", run):
+        return await _preview(client)
 
 
 async def _import(client) -> dict:
@@ -250,7 +299,7 @@ async def test_shard_over_the_unpacked_limit(signed_in, upstream, monkeypatch, a
 
 
 @pytest.mark.parametrize("announced", [True, False])
-@pytest.mark.parametrize("ask", [_versions, _preview])
+@pytest.mark.parametrize("ask", [_versions, _preview, _preview_here])
 @pytest.mark.parametrize("which", ["index", "shard"])
 async def test_the_rest_is_not_received(signed_in, upstream, monkeypatch, which, ask, announced):
     shard = upstream.serve_shards({"demo": _demo()})["demo"]
@@ -261,9 +310,10 @@ async def test_the_rest_is_not_received(signed_in, upstream, monkeypatch, which,
     limit = "INDEX_BYTES" if which == "index" else "SHARD_RECEIVED_BYTES"
     monkeypatch.setattr(limits, limit, 100 * KIB)
     _refused(await ask(signed_in), path[1:], 100 * KIB)
-    body = upstream.bodies[path]
-    assert body.read <= (0 if announced else 100 * KIB + 64 * KIB)
-    assert body.closed
+    if ask is not _preview:
+        body = upstream.bodies[path]
+        assert body.read <= (0 if announced else 100 * KIB + 64 * KIB)
+        assert body.closed
 
 
 @pytest.mark.parametrize("ask", [_versions, _preview])
@@ -291,7 +341,7 @@ async def test_many_small_records_take_little_memory(signed_in, upstream):
     assert peak.bytes < 40 * MIB
 
 
-@pytest.mark.parametrize("ask", [_versions, _preview])
+@pytest.mark.parametrize("ask", [_versions, _preview, _preview_here])
 @pytest.mark.parametrize("which", ["index", "shard"])
 async def test_lengths_without_data(signed_in, upstream, which, ask):
     """Lists that declare more values than follow, one in the other."""
@@ -310,7 +360,7 @@ async def test_lengths_without_data(signed_in, upstream, which, ask):
     assert peak.bytes < 10 * MIB
 
 
-@pytest.mark.parametrize("ask", [_versions, _preview])
+@pytest.mark.parametrize("ask", [_versions, _preview, _preview_here])
 @pytest.mark.parametrize("which", ["index", "shard"])
 async def test_an_answer_that_takes_too_long(signed_in, upstream, monkeypatch, which, ask):
     shard = upstream.serve_shards({"demo": _demo()})["demo"]
@@ -320,7 +370,8 @@ async def test_an_answer_that_takes_too_long(signed_in, upstream, monkeypatch, w
     monkeypatch.setattr(limits, "SMALL_FILE_SECONDS", 0.2)
     _refused(await ask(signed_in), path[1:], "0.2 seconds")
     assert upstream.bodies[path].read < 50
-    assert upstream.bodies[path].closed
+    if ask is not _preview:
+        assert upstream.bodies[path].closed
 
 
 async def test_index_and_shard_at_their_limits(signed_in, upstream, monkeypatch):
@@ -416,8 +467,10 @@ async def test_repodata_over_its_limit(signed_in, upstream, monkeypatch, tmp_pat
     path = _serve_repodata(upstream, _repodata(license="x" * 4 * MIB), compressed)
     monkeypatch.setattr(limits, "REPODATA_BYTES", 100 * KIB)
     _refused(await _preview(signed_in), path[1:], 100 * KIB)
+    assert list((tmp_path / "tmp").iterdir()) == []
+    _refused(await _preview_here(signed_in), path[1:], 100 * KIB)
     assert upstream.bodies[path].read <= 100 * KIB + 64 * KIB
-    assert list((tmp_path / "tmp").glob("conda-upstream-*")) == []
+    assert list((tmp_path / "tmp").glob("**/conda-upstream-*")) == []
 
 
 async def test_entries_in_repodata(signed_in, upstream, monkeypatch):
@@ -630,13 +683,14 @@ REFUSED_ENCODINGS = [
 
 
 @pytest.mark.parametrize(("encoding", "compress"), REFUSED_ENCODINGS)
-@pytest.mark.parametrize("ask", [_versions, _preview])
+@pytest.mark.parametrize("ask", [_versions, _preview, _preview_here])
 async def test_index_in_another_encoding(signed_in, upstream, ask, encoding, compress):
     upstream.serve_shards({"demo": _demo()})
     upstream.files[INDEX] = compress(upstream.files[INDEX])
     upstream.headers[INDEX] = {"Content-Encoding": encoding}
     _refused(await ask(signed_in), INDEX[1:], encoding)
-    assert upstream.bodies[INDEX].read == 0
+    if ask is not _preview:
+        assert upstream.bodies[INDEX].read == 0
 
 
 @pytest.mark.parametrize(("encoding", "compress"), REFUSED_ENCODINGS)
