@@ -178,13 +178,13 @@ class SignallingStorage(ObstoreStorage):
 
     first_chunk: asyncio.Event
 
-    async def put_stream(self, key, chunks, **kwargs):
+    async def stage_stream(self, key, chunks, **kwargs):
         async def _signalled():
             async for chunk in chunks:
                 self.first_chunk.set()
                 yield chunk
 
-        return await super().put_stream(key, _signalled(), **kwargs)
+        return await super().stage_stream(key, _signalled(), **kwargs)
 
 
 @pytest_asyncio.fixture
