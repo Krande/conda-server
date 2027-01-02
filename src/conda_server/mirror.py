@@ -35,10 +35,9 @@ from datetime import datetime
 
 import httpx
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from conda_server.config import get_settings
-from conda_server.db import get_sessionmaker
 from conda_server.issue_report import report_exception
 from conda_server.logging import get_logger
 from conda_server.metrics import (
@@ -383,10 +382,10 @@ def _upstream_headers_for(filename: str) -> tuple[str | None, str | None]:
     return None, None
 
 
-async def _channel_exists(session: AsyncSession, ref: _ChannelRef) -> bool:
+async def _channel_exists(conn: AsyncConnection, ref: _ChannelRef) -> bool:
     """Whether ``ref`` still names the same channel row in the database."""
     columns = (Channel.id, Channel.name, Channel.storage_prefix, Channel.created_at)
-    row = (await session.execute(select(*columns).where(Channel.id == ref.id))).one_or_none()
+    row = (await conn.execute(select(*columns).where(Channel.id == ref.id))).one_or_none()
     if row is None:
         return False
     return (row.id, row.name, row.storage_prefix, row.created_at) == (
@@ -405,11 +404,16 @@ async def _publish_for_channel(staged: StagedObject, channel: _ChannelRef) -> No
     concurrent channel delete either commits first (this raises ``ChannelGone``
     and leaves nothing at the key) or waits until ``publish()`` finishes (the
     wipe then removes the published object).
+
+    The channel check runs on the connection already holding the Postgres
+    advisory lock (via ``use_conn``) so holding shared locks across many
+    channels never requests a second connection from the pool.
     """
-    async with channel_shared_lock(channel.id):
-        async with get_sessionmaker()() as session:
-            if not await _channel_exists(session, channel):
-                raise ChannelGone(f"channel {channel.name!r} was deleted")
+    async with channel_shared_lock(channel.id) as use_conn:
+        async with use_conn() as conn:
+            exists = await _channel_exists(conn, channel)
+        if not exists:
+            raise ChannelGone(f"channel {channel.name!r} was deleted")
         await staged.publish()
 
 

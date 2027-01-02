@@ -17,15 +17,20 @@ import httpx
 import pytest
 import pytest_asyncio
 from obstore.store import LocalStore
-from sqlalchemy import update
+from sqlalchemy import text, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from conda_server import channel_storage, mirror, publish
 from conda_server import storage as storage_module
-from conda_server.db import get_sessionmaker
+from conda_server.db import get_engine, get_sessionmaker
 from conda_server.issue_report.reporter import reporter
 from conda_server.models import Channel, User
 from conda_server.storage import ObstoreStorage
 from tests.conftest import make_session_cookie
+
+from .test_commit_under_lock import separate_connections  # noqa: F401 - used by postgres tests
+from .test_migrations import database  # noqa: F401 - used by separate_connections
 
 PACKAGE_PATH = "/m/linux-64/pkg-1.0-0.conda"
 REPODATA_PATH = "/m/linux-64/repodata.json"
@@ -913,3 +918,291 @@ async def test_channel_shared_lock_postgres_recovers_if_acquire_or_unlock_fails(
         pass
     assert len(conns) == 2
     conns[1].close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+async def test_postgres_many_channels_concurrent_mirror_fetches_do_not_deadlock_pool(
+    separate_connections,  # noqa: F811
+    client,
+    local_storage,
+    admin_cookie,
+    reports,
+    monkeypatch,
+):
+    """20+ channels fetching concurrently on a 15-connection Postgres pool must not deadlock."""
+    # Shrink pool_timeout so a nested-checkout deadlock fails fast instead of waiting 30 s.
+    get_engine().pool._timeout = 5.0
+
+    channels = 20
+    files_per_channel = 10
+    for ch_idx in range(channels):
+        await _create_channel(
+            client,
+            admin_cookie,
+            name=f"m{ch_idx}",
+            mirror_url=f"https://upstream-{ch_idx}.example",
+        )
+
+    real_stage = local_storage.stage_stream
+
+    async def _slow_s3_stage(key, chunks, **kwargs):
+        staged = await real_stage(key, chunks, **kwargs)
+        real_publish = staged.publish
+
+        async def _slow_publish():
+            await asyncio.sleep(0.05)
+            await real_publish()
+
+        staged.publish = _slow_publish
+        return staged
+
+    monkeypatch.setattr(local_storage, "stage_stream", _slow_s3_stage)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"PKG_BYTES")
+
+    paths = [
+        f"/m{ch_idx}/linux-64/pkg-{pkg_idx}-1.0-0.conda"
+        for pkg_idx in range(files_per_channel)
+        for ch_idx in range(channels)
+    ]
+    sem = asyncio.Semaphore(25)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        mirror.set_http_client(http)
+        try:
+            async with asyncio.timeout(20):
+
+                async def _fetch(path: str) -> int:
+                    async with sem:
+                        resp = await client.get(path)
+                        return resp.status_code
+
+                statuses = await asyncio.gather(*(_fetch(p) for p in paths))
+        finally:
+            mirror.set_http_client(None)
+
+    assert statuses == [200] * (channels * files_per_channel)
+    assert reports == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+async def test_postgres_cross_process_locks_shared_vs_exclusive(
+    separate_connections,  # noqa: F811
+    database,  # noqa: F811
+):
+    """Real Postgres advisory locks: shared holders overlap, exclusive waits for shared."""
+    other_engine = create_async_engine(database)
+    try:
+        async with asyncio.timeout(10), publish.channel_shared_lock(77):
+            # Another process's shared advisory lock succeeds immediately.
+            async with other_engine.connect() as conn_shared:
+                await conn_shared.execution_options(isolation_level="AUTOCOMMIT")
+                got_shared = await conn_shared.scalar(
+                    text("SELECT pg_try_advisory_lock_shared(:ns, :cid)"),
+                    {"ns": publish.ADVISORY_LOCK_NAMESPACE, "cid": 77},
+                )
+                assert got_shared is True
+                await conn_shared.execute(
+                    text("SELECT pg_advisory_unlock_shared(:ns, :cid)"),
+                    {"ns": publish.ADVISORY_LOCK_NAMESPACE, "cid": 77},
+                )
+
+            # Another process's exclusive advisory lock cannot acquire while shared is held.
+            async with other_engine.connect() as conn_excl:
+                got_excl = await conn_excl.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(:ns, :cid)"),
+                    {"ns": publish.ADVISORY_LOCK_NAMESPACE, "cid": 77},
+                )
+                assert got_excl is False
+
+            # Another process blocking on pg_advisory_xact_lock waits until shared exits.
+            excl_acquired = asyncio.Event()
+            release_excl = asyncio.Event()
+
+            async def _other_process_delete() -> None:
+                async with other_engine.begin() as conn:
+                    await conn.execute(
+                        text("SELECT pg_advisory_xact_lock(:ns, :cid)"),
+                        {"ns": publish.ADVISORY_LOCK_NAMESPACE, "cid": 77},
+                    )
+                    excl_acquired.set()
+                    await release_excl.wait()
+
+            waiter = asyncio.create_task(_other_process_delete())
+            await asyncio.sleep(0.05)
+            assert not excl_acquired.is_set()
+
+        # Once our shared lock exits, the other process's exclusive lock acquires immediately.
+        async with asyncio.timeout(5):
+            await excl_acquired.wait()
+            release_excl.set()
+            await waiter
+    finally:
+        await other_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+async def test_postgres_cross_process_delete_and_recreate_aborts_stale_fetch(
+    separate_connections,  # noqa: F811
+    client,
+    local_storage,
+    admin_cookie,
+    reports,
+    objects_dir,
+    monkeypatch,
+):
+    """On real Postgres, an uncancelled fetch checks the channel on the lock connection and aborts."""
+    await _create_channel(client, admin_cookie, name="m", mirror_url="https://old.example")
+
+    async def _other_process_no_local_cancel(prefix: str) -> None:
+        return None
+
+    monkeypatch.setattr(channel_storage, "cancel_fetches", _other_process_no_local_cancel)
+
+    upstream = _HeldUpstream(b"STALE_PG_BYTES")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream.handler)) as http:
+        mirror.set_http_client(http)
+        try:
+            async with asyncio.timeout(10):
+                fetch_task = asyncio.create_task(client.get(PACKAGE_PATH))
+                await upstream.reached.wait()
+
+                assert (
+                    await client.delete("/api/channels/m", cookies={"session": admin_cookie})
+                ).status_code == 204
+                await _create_channel(
+                    client, admin_cookie, name="m", mirror_url="https://old.example"
+                )
+
+                upstream.release.set()
+                fetch_resp = await fetch_task
+        finally:
+            mirror.set_http_client(None)
+
+    assert fetch_resp.status_code == 404
+    assert await _listed_keys(local_storage, "m/") == []
+    assert _disk_files(objects_dir) == []
+    assert reports == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+async def test_postgres_killed_lock_connection_aborts_publish_and_recovers(
+    separate_connections,  # noqa: F811
+    database,  # noqa: F811
+    client,
+    local_storage,
+    admin_cookie,
+    objects_dir,
+    monkeypatch,
+):
+    """If the Postgres lock connection is terminated before the check, publish aborts and recovers."""
+    ch = await _create_channel(client, admin_cookie, name="m", mirror_url="https://up.example")
+    other_engine = create_async_engine(database)
+    killed_once = False
+    real_exists = mirror._channel_exists
+
+    async def _kill_lock_before_check(conn, ref):
+        nonlocal killed_once
+        if not killed_once:
+            killed_once = True
+            async with other_engine.connect() as admin_conn:
+                await admin_conn.execution_options(isolation_level="AUTOCOMMIT")
+                ended = await admin_conn.execute(
+                    text(
+                        "SELECT pg_terminate_backend(pid, 10000) FROM pg_locks"
+                        " WHERE locktype = 'advisory' AND classid = :ns AND objid = :cid"
+                        " AND database = (SELECT oid FROM pg_database"
+                        " WHERE datname = current_database())"
+                    ),
+                    {"ns": publish.ADVISORY_LOCK_NAMESPACE, "cid": ch["id"]},
+                )
+                assert ended.scalars().all() == [True]
+        return await real_exists(conn, ref)
+
+    monkeypatch.setattr(mirror, "_channel_exists", _kill_lock_before_check)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"RECOVERED_BYTES")
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            mirror.set_http_client(http)
+            try:
+                async with asyncio.timeout(10):
+                    # First request fails cleanly because the lock connection died; nothing published.
+                    with pytest.raises(SQLAlchemyError):
+                        await client.get(PACKAGE_PATH)
+                    assert await _listed_keys(local_storage, "m/") == []
+                    assert _disk_files(objects_dir) == []
+
+                    # Next request gets a fresh connection and succeeds.
+                    resp = await client.get(PACKAGE_PATH)
+                    assert resp.status_code == 200
+                    assert resp.content == b"RECOVERED_BYTES"
+            finally:
+                mirror.set_http_client(None)
+    finally:
+        await other_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+async def test_postgres_single_channel_concurrent_fetches_share_one_connection(
+    separate_connections,  # noqa: F811
+    client,
+    local_storage,
+    admin_cookie,
+    reports,
+    monkeypatch,
+):
+    """Many concurrent fetches for one mirror channel share one Postgres lock connection safely."""
+    await _create_channel(client, admin_cookie, name="m", mirror_url="https://up.example")
+    concurrency = 20
+    in_publish = 0
+    peak = 0
+    all_in = asyncio.Event()
+    checkedout_at_peak = 0
+    real_stage = local_storage.stage_stream
+
+    async def _barrier_stage(key, chunks, **kwargs):
+        staged = await real_stage(key, chunks, **kwargs)
+        real_publish = staged.publish
+
+        async def _barrier_publish():
+            nonlocal in_publish, peak, checkedout_at_peak
+            in_publish += 1
+            peak = max(peak, in_publish)
+            if in_publish == concurrency:
+                checkedout_at_peak = get_engine().pool.checkedout()
+                all_in.set()
+            await all_in.wait()
+            await real_publish()
+            in_publish -= 1
+
+        staged.publish = _barrier_publish
+        return staged
+
+    monkeypatch.setattr(local_storage, "stage_stream", _barrier_stage)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"PG_CONCURRENT")
+
+    paths = [f"/m/linux-64/pkg-{i}-1.0-0.conda" for i in range(concurrency)]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        mirror.set_http_client(http)
+        try:
+            async with asyncio.timeout(10):
+                responses = await asyncio.gather(*(client.get(p) for p in paths))
+        finally:
+            mirror.set_http_client(None)
+
+    assert [r.status_code for r in responses] == [200] * concurrency
+    assert peak == concurrency
+    # All 20 concurrent publishes on one channel hold only 1 Postgres connection.
+    assert checkedout_at_peak == 1
+    assert reports == []

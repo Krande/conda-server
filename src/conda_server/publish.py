@@ -103,7 +103,11 @@ async def _release_pg_shared_conn(conn: AsyncConnection, channel_id: int) -> Non
             await conn.invalidate()
         raise
     finally:
-        await conn.close()
+        with contextlib.suppress(Exception):
+            await conn.close()
+
+
+_ConnectionFactory = Callable[[], contextlib.AbstractAsyncContextManager[AsyncConnection]]
 
 
 class _ChannelLock:
@@ -117,9 +121,11 @@ class _ChannelLock:
     On Postgres, active shared holders share one dedicated autocommit
     connection holding ``pg_advisory_lock_shared`` for the channel so
     concurrent stores neither serialize nor consume a pool connection each.
-    If steady traffic keeps the count above zero for ``_SHARED_WAVE_SECONDS``,
-    new arrivals wait for the current wave to drain so a cross-process
-    exclusive lock cannot be starved.
+    Callers run their channel-existence check on that same connection (under
+    a short per-channel query lock) so checking never requests a second
+    connection from the pool. If steady traffic keeps the count above zero
+    for ``_SHARED_WAVE_SECONDS``, new arrivals wait for the current wave to
+    drain so a cross-process exclusive lock cannot be starved.
     """
 
     def __init__(self, channel_id: int) -> None:
@@ -129,6 +135,7 @@ class _ChannelLock:
         self._writer = False
         self._waiting_writers = 0
         self._pg_conn: AsyncConnection | None = None
+        self._pg_query_lock = asyncio.Lock()
         self._pg_acquired_at = 0.0
         self._pg_transitioning = False
         self._draining = False
@@ -157,7 +164,17 @@ class _ChannelLock:
             self._cond.notify_all()
 
     @contextlib.asynccontextmanager
-    async def shared(self, engine: AsyncEngine | None = None) -> AsyncIterator[None]:
+    async def _use_conn(self, engine: AsyncEngine | None) -> AsyncIterator[AsyncConnection]:
+        if self._pg_conn is not None:
+            async with self._pg_query_lock:
+                yield self._pg_conn
+            return
+        assert engine is not None
+        async with engine.connect() as conn:
+            yield conn
+
+    @contextlib.asynccontextmanager
+    async def shared(self, engine: AsyncEngine | None = None) -> AsyncIterator[_ConnectionFactory]:
         is_pg = engine is not None and engine.dialect.name == "postgresql"
         async with self._cond:
             while True:
@@ -213,7 +230,7 @@ class _ChannelLock:
                 self._cond.notify_all()
 
         try:
-            yield
+            yield lambda: self._use_conn(engine)
         finally:
             conn_to_release: AsyncConnection | None = None
             async with self._cond:
@@ -277,15 +294,21 @@ async def channel_write_lock(session: AsyncSession, channel_id: int) -> AsyncIte
 @contextlib.asynccontextmanager
 async def channel_shared_lock(
     channel_id: int, *, engine: AsyncEngine | None = None
-) -> AsyncIterator[None]:
+) -> AsyncIterator[_ConnectionFactory]:
     """Hold a shared lock on ``channel_id`` so channel deletion waits for this work.
 
     Multiple callers may hold it at once (for example concurrent mirror stores
     making staged objects visible), while :func:`channel_write_lock` waits for
     all active shared holders to finish and blocks new ones until it releases.
+
+    Yields a context-manager factory for running a short read query under the
+    lock: on Postgres it reuses the connection already holding the advisory
+    lock (avoiding a second pool checkout), and on SQLite it opens and closes
+    a short connection before the caller's I/O.
     """
-    async with _process_lock(channel_id).shared(engine or get_engine()):
-        yield
+    resolved = engine or get_engine()
+    async with _process_lock(channel_id).shared(resolved) as use_conn:
+        yield use_conn
 
 
 class Readable(Protocol):
