@@ -406,12 +406,14 @@ async def _publish_for_channel(staged: StagedObject, channel: _ChannelRef) -> No
     wipe then removes the published object).
 
     The channel check runs on the connection already holding the Postgres
-    advisory lock (via ``use_conn``) so holding shared locks across many
-    channels never requests a second connection from the pool.
+    advisory lock so holding shared locks across many channels never requests
+    a second connection from the pool.
     """
-    async with channel_shared_lock(channel.id) as use_conn:
-        async with use_conn() as conn:
-            exists = await _channel_exists(conn, channel)
+
+    async def _exists(conn: AsyncConnection) -> bool:
+        return await _channel_exists(conn, channel)
+
+    async with channel_shared_lock(channel.id, _exists) as exists:
         if not exists:
             raise ChannelGone(f"channel {channel.name!r} was deleted")
         await staged.publish()

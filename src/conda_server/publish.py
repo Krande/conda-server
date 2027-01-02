@@ -29,12 +29,13 @@ import hashlib
 import os
 import tempfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 import rattler
 from sqlalchemy import Row, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from conda_server.db import get_engine, get_sessionmaker
@@ -90,24 +91,91 @@ ADVISORY_LOCK_NAMESPACE = 0x63696478
 #: process (such as ``delete_channel``) cannot be starved by steady traffic.
 _SHARED_WAVE_SECONDS = 1.0
 
+#: How long giving a shared lock back may take. That includes waiting for the
+#: statement of a cancelled caller. After it the connection is dropped, which
+#: ends its session on the server and with it the lock.
+_RELEASE_SECONDS = 5.0
 
-async def _release_pg_shared_conn(conn: AsyncConnection, channel_id: int) -> None:
-    """Unlock the shared session advisory lock and close ``conn``."""
+#: How long one step of dropping a connection may take before it is cut off.
+_DROP_SECONDS = 2.0
+
+
+async def _stop(task: asyncio.Task[Any]) -> None:
+    """Cancel ``task`` and wait for its end.
+
+    A cancelled statement first asks the server to end it, and only another
+    cancellation makes it give up on a server that doesn't answer.
+    """
+    while not task.done():
+        task.cancel()
+        await asyncio.wait({task}, timeout=_DROP_SECONDS)
+
+
+async def _bounded(work: Coroutine[Any, Any, None], seconds: float) -> None:
+    """Run ``work`` for at most ``seconds``, plus the time it takes to stop it."""
+    task = asyncio.create_task(work)
     try:
-        await conn.execute(
-            text("SELECT pg_advisory_unlock_shared(:namespace, :channel_id)"),
-            {"namespace": ADVISORY_LOCK_NAMESPACE, "channel_id": channel_id},
-        )
-    except BaseException:
+        await asyncio.wait({task}, timeout=seconds)
+    finally:
+        late = not task.done()
+        await _stop(task)
+    if late:
+        raise TimeoutError(f"the database did not answer within {seconds:g} s")
+    task.result()
+
+
+async def _drop(conn: AsyncConnection) -> None:
+    """End the session of ``conn`` and give its place in the pool back."""
+    try:
         with contextlib.suppress(Exception):
-            await conn.invalidate()
-        raise
+            await _bounded(conn.invalidate(), _DROP_SECONDS)
     finally:
         with contextlib.suppress(Exception):
-            await conn.close()
+            await _bounded(conn.close(), _DROP_SECONDS)
 
 
-_ConnectionFactory = Callable[[], contextlib.AbstractAsyncContextManager[AsyncConnection]]
+async def _is_broken(conn: AsyncConnection) -> bool:
+    """Whether the session of ``conn`` is gone, asked after a statement failed.
+
+    The error alone doesn't tell: the one a terminated session sends can
+    arrive before the driver notices that the connection is closed.
+    """
+    if conn.invalidated:
+        return True
+    try:
+        await conn.execute(text("SELECT 1"))
+    except Exception:
+        return True
+    return False
+
+
+class _LockLost(Exception):
+    """The connection with the shared lock broke before the check succeeded.
+
+    ``error`` is what the caller's own check failed with, ``None`` if another
+    caller found out while this one waited for its turn.
+    """
+
+    def __init__(self, error: Exception | None = None) -> None:
+        super().__init__("the connection holding the shared channel lock is gone")
+        self.error = error
+
+
+class _SharedHold:
+    """One connection with the shared advisory lock, and who relies on it."""
+
+    def __init__(self) -> None:
+        self.opening: asyncio.Task[None] | None = None
+        #: Set once the lock is held.
+        self.conn: AsyncConnection | None = None
+        self.acquired_at = 0.0
+        self.holders = 1
+        self.broken = False
+        #: Held while a statement runs on ``conn``, even if its caller is gone.
+        self.query_lock = asyncio.Lock()
+        self.statement: asyncio.Task[Any] | None = None
+        #: Gives ``conn`` back, or drops it if it broke.
+        self.closing: asyncio.Task[None] | None = None
 
 
 class _ChannelLock:
@@ -121,136 +189,231 @@ class _ChannelLock:
     On Postgres, active shared holders share one dedicated autocommit
     connection holding ``pg_advisory_lock_shared`` for the channel so
     concurrent stores neither serialize nor consume a pool connection each.
-    Callers run their channel-existence check on that same connection (under
-    a short per-channel query lock) so checking never requests a second
-    connection from the pool. If steady traffic keeps the count above zero
-    for ``_SHARED_WAVE_SECONDS``, new arrivals wait for the current wave to
-    drain so a cross-process exclusive lock cannot be starved.
+    Their checks run on that same connection, one at a time, so checking
+    never requests a second connection from the pool. If steady traffic keeps
+    the connection in use for ``_SHARED_WAVE_SECONDS``, new arrivals wait for
+    the current wave to drain so a cross-process exclusive lock cannot be
+    starved.
+
+    The connection belongs to none of the holders. Opening it, each check and
+    giving it back run in tasks of their own, because cancelling a statement
+    ends the session, and the lock with it, for everyone. Once it is known to
+    be broken it is dropped at once and nobody joins it any more: the next
+    holder opens another. Those that began under it still count as active, so
+    exclusive callers of this process wait for them too.
+
+    State only changes between two awaits, so it needs no lock of its own;
+    :meth:`_notify` wakes everyone who waits for a change.
     """
 
     def __init__(self, channel_id: int) -> None:
-        self._channel_id = channel_id
-        self._cond = asyncio.Condition()
+        self._params = {"namespace": ADVISORY_LOCK_NAMESPACE, "channel_id": channel_id}
+        self._changed = asyncio.Event()
         self._readers = 0
         self._writer = False
         self._waiting_writers = 0
-        self._pg_conn: AsyncConnection | None = None
-        self._pg_query_lock = asyncio.Lock()
-        self._pg_acquired_at = 0.0
-        self._pg_transitioning = False
-        self._draining = False
+        #: The hold new shared callers join, if there is one.
+        self._hold: _SharedHold | None = None
+        self._releasing = False
+        #: The event loop keeps only weak references to tasks.
+        self._tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def _waiters(self) -> int:
         """Truthy while an exclusive caller is queued."""
         return self._waiting_writers
 
+    def _notify(self) -> None:
+        changed, self._changed = self._changed, asyncio.Event()
+        changed.set()
+
+    def _spawn[T](self, work: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+        task = asyncio.create_task(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
     async def __aenter__(self) -> None:
-        async with self._cond:
-            self._waiting_writers += 1
-            try:
-                while self._writer or self._readers or self._pg_transitioning:
-                    await self._cond.wait()
-            except BaseException:
-                self._waiting_writers -= 1
-                self._cond.notify_all()
-                raise
-            self._waiting_writers -= 1
+        self._waiting_writers += 1
+        try:
+            while self._writer or self._readers or self._releasing:
+                await self._changed.wait()
             self._writer = True
+        finally:
+            self._waiting_writers -= 1
+            if not self._writer:
+                self._notify()
 
     async def __aexit__(self, *_exc: object) -> None:
-        async with self._cond:
-            self._writer = False
-            self._cond.notify_all()
+        self._writer = False
+        self._notify()
 
     @contextlib.asynccontextmanager
-    async def _use_conn(self, engine: AsyncEngine | None) -> AsyncIterator[AsyncConnection]:
-        if self._pg_conn is not None:
-            async with self._pg_query_lock:
-                yield self._pg_conn
-            return
-        assert engine is not None
-        async with engine.connect() as conn:
-            yield conn
-
-    @contextlib.asynccontextmanager
-    async def shared(self, engine: AsyncEngine | None = None) -> AsyncIterator[_ConnectionFactory]:
-        is_pg = engine is not None and engine.dialect.name == "postgresql"
-        async with self._cond:
-            while True:
-                if (
-                    self._writer
-                    or self._waiting_writers
-                    or self._pg_transitioning
-                    or self._draining
-                ):
-                    await self._cond.wait()
-                    continue
-                if (
-                    is_pg
-                    and self._readers > 0
-                    and self._pg_conn is not None
-                    and time.monotonic() - self._pg_acquired_at >= _SHARED_WAVE_SECONDS
-                ):
-                    self._draining = True
-                    await self._cond.wait()
-                    continue
-                break
-            need_pg = is_pg and self._readers == 0
-            if need_pg:
-                self._pg_transitioning = True
-            else:
-                self._readers += 1
-
-        if need_pg:
-            assert engine is not None
-            conn: AsyncConnection | None = None
+    async def shared[T](
+        self, engine: AsyncEngine, check: Callable[[AsyncConnection], Awaitable[T]] | None
+    ) -> AsyncIterator[T | None]:
+        failures = 0
+        while True:
+            hold = await self._join(engine)
             try:
-                conn = await engine.connect()
+                result = await self._run_check(hold, engine, check)
+                break
+            except _LockLost as lost:
+                error = lost.error
+                await self._leave(hold)
+            except BaseException as exc:
+                await self._leave(hold, exc)
+                raise
+            if error is not None:
+                failures += 1
+                if failures == 2:
+                    raise error
+        try:
+            yield result
+        except BaseException as exc:
+            await self._leave(hold, exc)
+            raise
+        await self._leave(hold)
+
+    def _must_wait(self) -> bool:
+        """Whether a new shared caller may neither join a hold nor open one."""
+        if self._writer or self._waiting_writers or self._releasing:
+            return True
+        hold = self._hold
+        return hold is not None and (
+            hold.conn is None or time.monotonic() - hold.acquired_at >= _SHARED_WAVE_SECONDS
+        )
+
+    async def _join(self, engine: AsyncEngine) -> _SharedHold | None:
+        """Count the caller as active, on Postgres under a held advisory lock."""
+        while self._must_wait():
+            await self._changed.wait()
+        self._readers += 1
+        if engine.dialect.name != "postgresql":
+            return None
+        hold = self._hold
+        if hold is not None:
+            hold.holders += 1
+            return hold
+        hold = self._hold = _SharedHold()
+        hold.opening = self._spawn(self._open(hold, engine))
+        try:
+            await asyncio.shield(hold.opening)
+        except BaseException as exc:
+            await self._leave(hold, exc)
+            raise
+        return hold
+
+    async def _open(self, hold: _SharedHold, engine: AsyncEngine) -> None:
+        # A connection that waited in the pool may have broken there. The
+        # first failure makes the pool replace those, so the second is real.
+        for last in (False, True):
+            conn = await engine.connect()
+            try:
                 await conn.execution_options(isolation_level="AUTOCOMMIT")
                 await conn.execute(
-                    text("SELECT pg_advisory_lock_shared(:namespace, :channel_id)"),
-                    {"namespace": ADVISORY_LOCK_NAMESPACE, "channel_id": self._channel_id},
+                    text("SELECT pg_advisory_lock_shared(:namespace, :channel_id)"), self._params
                 )
-            except BaseException:
-                if conn is not None:
-                    with contextlib.suppress(Exception):
-                        await conn.invalidate()
-                    with contextlib.suppress(Exception):
-                        await conn.close()
-                async with self._cond:
-                    self._pg_transitioning = False
-                    self._cond.notify_all()
-                raise
-            async with self._cond:
-                self._pg_conn = conn
-                self._pg_acquired_at = time.monotonic()
-                self._readers = 1
-                self._pg_transitioning = False
-                self._cond.notify_all()
-
-        try:
-            yield lambda: self._use_conn(engine)
-        finally:
-            conn_to_release: AsyncConnection | None = None
-            async with self._cond:
-                self._readers -= 1
-                if self._readers == 0:
-                    if self._pg_conn is not None:
-                        conn_to_release = self._pg_conn
-                        self._pg_conn = None
-                        self._pg_transitioning = True
-                    else:
-                        self._draining = False
-                        self._cond.notify_all()
-            if conn_to_release is not None:
+            except BaseException as exc:
                 try:
-                    await _release_pg_shared_conn(conn_to_release, self._channel_id)
+                    stale = not last and isinstance(exc, SQLAlchemyError) and await _is_broken(conn)
                 finally:
-                    async with self._cond:
-                        self._pg_transitioning = False
-                        self._draining = False
-                        self._cond.notify_all()
+                    await _drop(conn)
+                if not stale:
+                    raise
+            else:
+                hold.conn = conn
+                hold.acquired_at = time.monotonic()
+                self._notify()
+                return
+
+    async def _run_check[T](
+        self,
+        hold: _SharedHold | None,
+        engine: AsyncEngine,
+        check: Callable[[AsyncConnection], Awaitable[T]] | None,
+    ) -> T | None:
+        if check is None:
+            return None
+        if hold is None:
+            async with engine.connect() as conn:
+                return await check(conn)
+        await hold.query_lock.acquire()
+        if hold.broken:
+            hold.query_lock.release()
+            raise _LockLost
+        statement = self._spawn(self._check_on(hold, check))
+        statement.add_done_callback(lambda _task: hold.query_lock.release())
+        hold.statement = statement
+        return await asyncio.shield(statement)
+
+    async def _check_on[T](
+        self, hold: _SharedHold, check: Callable[[AsyncConnection], Awaitable[T]]
+    ) -> T:
+        assert hold.conn is not None
+        try:
+            return await check(hold.conn)
+        except Exception as exc:
+            if not await _is_broken(hold.conn):
+                raise
+            log.warning("publish.shared_lock_lost", **self._params, error=str(exc))
+            hold.broken = True
+            if self._hold is hold:
+                self._hold = None
+            if hold.closing is None:
+                hold.closing = self._spawn(_drop(hold.conn))
+            self._notify()
+            raise _LockLost(exc) from exc
+
+    async def _leave(self, hold: _SharedHold | None, exc: BaseException | None = None) -> None:
+        """Stop counting the caller as active; the last one gives the lock back.
+
+        Waits until that is done, and never raises because it failed. A
+        cancelled caller (``exc``) doesn't wait: it goes on in the background.
+        """
+        self._readers -= 1
+        if hold is not None:
+            hold.holders -= 1
+            if hold.holders == 0 and hold.closing is None:
+                self._hold = None
+                self._releasing = True
+                hold.closing = self._spawn(self._release(hold))
+        self._notify()
+        if (
+            hold is not None
+            and hold.closing is not None
+            and not isinstance(exc, asyncio.CancelledError)
+        ):
+            await asyncio.wait({hold.closing})
+
+    async def _release(self, hold: _SharedHold) -> None:
+        try:
+            if hold.opening is not None:
+                await _stop(hold.opening)
+            if hold.conn is None:
+                return  # never opened, and _open cleaned up
+            returned = False
+            try:
+                await _bounded(self._unlock(hold, hold.conn), _RELEASE_SECONDS)
+                returned = True
+            except Exception as exc:
+                log.warning("publish.shared_unlock_failed", **self._params, error=str(exc))
+            finally:
+                if not returned:
+                    if hold.statement is not None:
+                        await _stop(hold.statement)
+                    await _drop(hold.conn)
+        finally:
+            self._releasing = False
+            self._notify()
+
+    async def _unlock(self, hold: _SharedHold, conn: AsyncConnection) -> None:
+        # The statement of a cancelled caller may still run.
+        async with hold.query_lock:
+            await conn.execute(
+                text("SELECT pg_advisory_unlock_shared(:namespace, :channel_id)"), self._params
+            )
+            await conn.close()
 
 
 _PROCESS_LOCKS: dict[int, _ChannelLock] = {}
@@ -292,23 +455,37 @@ async def channel_write_lock(session: AsyncSession, channel_id: int) -> AsyncIte
 
 
 @contextlib.asynccontextmanager
-async def channel_shared_lock(
-    channel_id: int, *, engine: AsyncEngine | None = None
-) -> AsyncIterator[_ConnectionFactory]:
+async def channel_shared_lock[T](
+    channel_id: int,
+    check: Callable[[AsyncConnection], Awaitable[T]] | None = None,
+    *,
+    engine: AsyncEngine | None = None,
+) -> AsyncIterator[T | None]:
     """Hold a shared lock on ``channel_id`` so channel deletion waits for this work.
 
     Multiple callers may hold it at once (for example concurrent mirror stores
     making staged objects visible), while :func:`channel_write_lock` waits for
     all active shared holders to finish and blocks new ones until it releases.
 
-    Yields a context-manager factory for running a short read query under the
-    lock: on Postgres it reuses the connection already holding the advisory
-    lock (avoiding a second pool checkout), and on SQLite it opens and closes
-    a short connection before the caller's I/O.
+    ``check`` is a short read query, run under the lock before the block is
+    entered; the block gets its result. On Postgres it runs on the connection
+    already holding the advisory lock (avoiding a second pool checkout), and
+    on SQLite on a short connection closed before the caller's I/O. If that
+    shared connection turns out to be broken, ``check`` runs once more under a
+    new lock, and a second failure is raised. So the block never starts
+    without a check that succeeded while the lock was held. ``check`` may go
+    on for a while after its caller was cancelled, and so must not rely on it.
+
+    Leaving the block doesn't fail because the lock can't be given back: that
+    is logged, and the connection dropped, which releases the lock.
+
+    What this can't repair: if the connection dies while the block runs, the
+    block goes on without the lock between processes, because the server
+    releases it with the session. Exclusive callers of this process still wait
+    for the block, those of another process no longer do.
     """
-    resolved = engine or get_engine()
-    async with _process_lock(channel_id).shared(resolved) as use_conn:
-        yield use_conn
+    async with _process_lock(channel_id).shared(engine or get_engine(), check) as result:
+        yield result
 
 
 class Readable(Protocol):

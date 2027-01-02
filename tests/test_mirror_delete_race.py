@@ -1091,7 +1091,8 @@ async def test_postgres_cross_process_delete_and_recreate_aborts_stale_fetch(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("database", ["postgres"], indirect=True)
-async def test_postgres_killed_lock_connection_aborts_publish_and_recovers(
+@pytest.mark.parametrize("kills", [1, 2])
+async def test_postgres_connection_killed_before_the_check_is_replaced_once(
     separate_connections,  # noqa: F811
     database,  # noqa: F811
     client,
@@ -1099,17 +1100,18 @@ async def test_postgres_killed_lock_connection_aborts_publish_and_recovers(
     admin_cookie,
     objects_dir,
     monkeypatch,
+    kills,
 ):
-    """If the Postgres lock connection is terminated before the check, publish aborts and recovers."""
+    """A store checks again under a new lock if its connection died, and fails the second time."""
     ch = await _create_channel(client, admin_cookie, name="m", mirror_url="https://up.example")
     other_engine = create_async_engine(database)
-    killed_once = False
+    killed = 0
     real_exists = mirror._channel_exists
 
     async def _kill_lock_before_check(conn, ref):
-        nonlocal killed_once
-        if not killed_once:
-            killed_once = True
+        nonlocal killed
+        if killed < kills:
+            killed += 1
             async with other_engine.connect() as admin_conn:
                 await admin_conn.execution_options(isolation_level="AUTOCOMMIT")
                 ended = await admin_conn.execute(
@@ -1134,16 +1136,16 @@ async def test_postgres_killed_lock_connection_aborts_publish_and_recovers(
             mirror.set_http_client(http)
             try:
                 async with asyncio.timeout(10):
-                    # First request fails cleanly because the lock connection died; nothing published.
-                    with pytest.raises(SQLAlchemyError):
-                        await client.get(PACKAGE_PATH)
-                    assert await _listed_keys(local_storage, "m/") == []
-                    assert _disk_files(objects_dir) == []
+                    if kills == 2:
+                        with pytest.raises(SQLAlchemyError):
+                            await client.get(PACKAGE_PATH)
+                        assert await _listed_keys(local_storage, "m/") == []
+                        assert _disk_files(objects_dir) == []
 
-                    # Next request gets a fresh connection and succeeds.
                     resp = await client.get(PACKAGE_PATH)
                     assert resp.status_code == 200
                     assert resp.content == b"RECOVERED_BYTES"
+                    assert killed == kills
             finally:
                 mirror.set_http_client(None)
     finally:
