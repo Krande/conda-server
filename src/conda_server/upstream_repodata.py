@@ -15,7 +15,6 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
 
 import httpx
 import rattler
@@ -115,9 +114,21 @@ class UpstreamRepodata:
             try:
                 self._records[key] = await self._fetch_records(key[0], name)
             except (UpstreamNotAllowed, limits.UpstreamAnswerRefused) as exc:
-                self.refused = exc
+                self.refused = self.refused or exc
                 raise
         return self._records[key]
+
+    async def _fetch_small_file(
+        self, url: str, what: str, *, received_limit: int, limit: int
+    ) -> limits.SmallFile:
+        try:
+            return await limits.fetch_msgpack_zst(
+                get_upstream_client(), url, what, received_limit=received_limit, limit=limit
+            )
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise limits.UpstreamAnswerRefused(
+                f"upstream fetch failed for {what}: {exc or type(exc).__name__}"
+            ) from exc
 
     async def _fetch_records(
         self, subdir: str, name: rattler.PackageName
@@ -136,15 +147,14 @@ class UpstreamRepodata:
         async with self._shard_slots:
             filename = f"{digest.hex()}.msgpack.zst"
             what = f"{subdir}/{filename}"
-            shard = await limits.fetch_msgpack_zst(
-                get_upstream_client(),
-                urljoin(index.base_url, filename),
+            shard = await self._fetch_small_file(
+                f"{index.base_url}{filename}",
                 what,
                 received_limit=limits.SHARD_RECEIVED_BYTES,
                 limit=limits.SHARD_BYTES,
             )
             if shard.status >= 400:
-                raise RuntimeError(f"upstream returned {shard.status} for {what}")
+                raise limits.UpstreamAnswerRefused(f"upstream returned {shard.status} for {what}")
             self._shard_bytes.take(max(shard.received, len(shard.content)))
             return await asyncio.to_thread(self._parse_shard, subdir, name, shard.content, what)
 
@@ -166,8 +176,7 @@ class UpstreamRepodata:
         base = f"{self._url}/{subdir}/"
         url = f"{base}repodata_shards.msgpack.zst"
         what = f"{subdir}/repodata_shards.msgpack.zst"
-        fetched = await limits.fetch_msgpack_zst(
-            get_upstream_client(),
+        fetched = await self._fetch_small_file(
             url,
             what,
             received_limit=limits.INDEX_BYTES,
@@ -175,9 +184,10 @@ class UpstreamRepodata:
         )
         if fetched.status < 400:
             index = await asyncio.to_thread(limits.read_shards_index, fetched.content, what)
-            shards_base = index.shards_base_url or b""
-            shards_url = urljoin(url, shards_base.decode())
-            return _Shards(shards_url.rstrip("/") + "/" if shards_base else base, index.shards)
+            shards_url = limits.resolve_shards_base_url(self._url, subdir, index.shards_base_url)
+            return _Shards(shards_url, index.shards)
+        if fetched.status not in (httpx.codes.FORBIDDEN, httpx.codes.NOT_FOUND):
+            raise limits.UpstreamAnswerRefused(f"upstream returned {fetched.status} for {what}")
 
         path = Path(self._tmp.name) / f"{subdir}.json"
         for filename in ("repodata.json.zst", "repodata.json"):
@@ -190,9 +200,17 @@ class UpstreamRepodata:
 
     async def _download(self, url: str, what: str, path: Path) -> bool:
         """Stream ``url`` to ``path``, unpacked. False when it doesn't exist."""
-        async with limits.open_upstream(get_upstream_client(), url) as resp:
-            if resp.status_code in (httpx.codes.FORBIDDEN, httpx.codes.NOT_FOUND):
-                return False
-            resp.raise_for_status()
-            await limits.download_repodata(resp, what, path, self._disk, self._entries)
+        try:
+            async with limits.open_upstream(get_upstream_client(), url) as resp:
+                if resp.status_code in (httpx.codes.FORBIDDEN, httpx.codes.NOT_FOUND):
+                    return False
+                if resp.status_code >= 400:
+                    raise limits.UpstreamAnswerRefused(
+                        f"upstream returned {resp.status_code} for {what}"
+                    )
+                await limits.download_repodata(resp, what, path, self._disk, self._entries)
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise limits.UpstreamAnswerRefused(
+                f"upstream fetch failed for {what}: {exc or type(exc).__name__}"
+            ) from exc
         return True

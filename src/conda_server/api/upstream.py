@@ -28,7 +28,6 @@ import asyncio
 import time
 from dataclasses import dataclass
 from typing import Annotated, Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -183,36 +182,6 @@ def _normalize_url(url: str) -> str:
 
 def _shards_index_url(upstream_url: str, subdir: str) -> str:
     return f"{upstream_url}/{subdir}/repodata_shards.msgpack.zst"
-
-
-def _shard_url(upstream_url: str, subdir: str, shards_base_url: Any, sha_hex: str) -> str:
-    """URL of a shard, given the index's ``info.shards_base_url``.
-
-    That one is relative to the index, so to the subdir, or absolute, possibly
-    on another host. Absent or empty means the subdir itself. As in rattler, it
-    names a directory with or without a trailing slash.
-
-    It comes from the upstream, so only http(s) is accepted. Whether the host
-    may be contacted is up to the upstream client.
-    """
-    subdir_url = f"{upstream_url}/{subdir}/"
-    try:
-        parts = urlsplit(urljoin(subdir_url, (shards_base_url or b"").decode("utf-8")))
-        netloc = parts.netloc
-        if netloc != urlsplit(subdir_url).netloc:
-            # Credentials are only ever the ones in the user's own URL.
-            netloc = netloc.rpartition("@")[2]
-        path = f"{parts.path.removesuffix('/')}/{sha_hex}.msgpack.zst"
-        url = httpx.URL(urlunsplit((parts.scheme, netloc, path, "", "")))
-        usable = url.scheme in ("http", "https") and bool(url.host)
-    except (AttributeError, ValueError, httpx.InvalidURL):
-        usable = False
-    if not usable:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="upstream shards index has an invalid shards_base_url",
-        )
-    return str(url)
 
 
 async def _fetch_small_file(
@@ -412,7 +381,7 @@ async def upstream_versions(
         )
     what = f"{subdir}/{sha_bytes.hex()}.msgpack.zst"
     shard = await _fetch_shard(
-        _shard_url(upstream_url, subdir, index.shards_base_url, sha_bytes.hex()), what
+        limits.shard_url(upstream_url, subdir, index.shards_base_url, sha_bytes.hex()), what
     )
     if shard is None:
         return UpstreamVersionsResult(
