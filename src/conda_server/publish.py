@@ -28,15 +28,16 @@ import datetime as _dt
 import hashlib
 import os
 import tempfile
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 import rattler
 from sqlalchemy import Row, select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
-from conda_server.db import get_sessionmaker
+from conda_server.db import get_engine, get_sessionmaker
 from conda_server.indexer import (
     IndexResult,
     apply_about,
@@ -84,27 +85,179 @@ _PUBLISH_CONCURRENCY = 8
 #: sharing the database. The second key is the channel id. ("cidx")
 ADVISORY_LOCK_NAMESPACE = 0x63696478
 
-_PROCESS_LOCKS: dict[int, asyncio.Lock] = {}
+#: How long one shared Postgres advisory-lock hold lets new in-process readers
+#: piggyback before briefly draining to 0 so an exclusive waiter in another
+#: process (such as ``delete_channel``) cannot be starved by steady traffic.
+_SHARED_WAVE_SECONDS = 1.0
 
 
-def _process_lock(channel_id: int) -> asyncio.Lock:
+async def _release_pg_shared_conn(conn: AsyncConnection, channel_id: int) -> None:
+    """Unlock the shared session advisory lock and close ``conn``."""
+    try:
+        await conn.execute(
+            text("SELECT pg_advisory_unlock_shared(:namespace, :channel_id)"),
+            {"namespace": ADVISORY_LOCK_NAMESPACE, "channel_id": channel_id},
+        )
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await conn.invalidate()
+        raise
+    finally:
+        await conn.close()
+
+
+class _ChannelLock:
+    """In-process reader-writer lock for one channel.
+
+    Multiple shared holders (mirror stores) run concurrently. Exclusive
+    holders (uploads, package deletes, reindexes, channel deletion) wait for
+    active shared holders and block new shared acquisitions while waiting so
+    deletes are not starved by steady mirror traffic.
+
+    On Postgres, active shared holders share one dedicated autocommit
+    connection holding ``pg_advisory_lock_shared`` for the channel so
+    concurrent stores neither serialize nor consume a pool connection each.
+    If steady traffic keeps the count above zero for ``_SHARED_WAVE_SECONDS``,
+    new arrivals wait for the current wave to drain so a cross-process
+    exclusive lock cannot be starved.
+    """
+
+    def __init__(self, channel_id: int) -> None:
+        self._channel_id = channel_id
+        self._cond = asyncio.Condition()
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+        self._pg_conn: AsyncConnection | None = None
+        self._pg_acquired_at = 0.0
+        self._pg_transitioning = False
+        self._draining = False
+
+    @property
+    def _waiters(self) -> int:
+        """Truthy while an exclusive caller is queued."""
+        return self._waiting_writers
+
+    async def __aenter__(self) -> None:
+        async with self._cond:
+            self._waiting_writers += 1
+            try:
+                while self._writer or self._readers or self._pg_transitioning:
+                    await self._cond.wait()
+            except BaseException:
+                self._waiting_writers -= 1
+                self._cond.notify_all()
+                raise
+            self._waiting_writers -= 1
+            self._writer = True
+
+    async def __aexit__(self, *_exc: object) -> None:
+        async with self._cond:
+            self._writer = False
+            self._cond.notify_all()
+
+    @contextlib.asynccontextmanager
+    async def shared(self, engine: AsyncEngine | None = None) -> AsyncIterator[None]:
+        is_pg = engine is not None and engine.dialect.name == "postgresql"
+        async with self._cond:
+            while True:
+                if (
+                    self._writer
+                    or self._waiting_writers
+                    or self._pg_transitioning
+                    or self._draining
+                ):
+                    await self._cond.wait()
+                    continue
+                if (
+                    is_pg
+                    and self._readers > 0
+                    and self._pg_conn is not None
+                    and time.monotonic() - self._pg_acquired_at >= _SHARED_WAVE_SECONDS
+                ):
+                    self._draining = True
+                    await self._cond.wait()
+                    continue
+                break
+            need_pg = is_pg and self._readers == 0
+            if need_pg:
+                self._pg_transitioning = True
+            else:
+                self._readers += 1
+
+        if need_pg:
+            assert engine is not None
+            conn: AsyncConnection | None = None
+            try:
+                conn = await engine.connect()
+                await conn.execution_options(isolation_level="AUTOCOMMIT")
+                await conn.execute(
+                    text("SELECT pg_advisory_lock_shared(:namespace, :channel_id)"),
+                    {"namespace": ADVISORY_LOCK_NAMESPACE, "channel_id": self._channel_id},
+                )
+            except BaseException:
+                if conn is not None:
+                    with contextlib.suppress(Exception):
+                        await conn.invalidate()
+                    with contextlib.suppress(Exception):
+                        await conn.close()
+                async with self._cond:
+                    self._pg_transitioning = False
+                    self._cond.notify_all()
+                raise
+            async with self._cond:
+                self._pg_conn = conn
+                self._pg_acquired_at = time.monotonic()
+                self._readers = 1
+                self._pg_transitioning = False
+                self._cond.notify_all()
+
+        try:
+            yield
+        finally:
+            conn_to_release: AsyncConnection | None = None
+            async with self._cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    if self._pg_conn is not None:
+                        conn_to_release = self._pg_conn
+                        self._pg_conn = None
+                        self._pg_transitioning = True
+                    else:
+                        self._draining = False
+                        self._cond.notify_all()
+            if conn_to_release is not None:
+                try:
+                    await _release_pg_shared_conn(conn_to_release, self._channel_id)
+                finally:
+                    async with self._cond:
+                        self._pg_transitioning = False
+                        self._draining = False
+                        self._cond.notify_all()
+
+
+_PROCESS_LOCKS: dict[int, _ChannelLock] = {}
+
+
+def _process_lock(channel_id: int) -> _ChannelLock:
     lock = _PROCESS_LOCKS.get(channel_id)
     if lock is None:
-        lock = _PROCESS_LOCKS[channel_id] = asyncio.Lock()
+        lock = _PROCESS_LOCKS[channel_id] = _ChannelLock(channel_id)
     return lock
 
 
 @contextlib.asynccontextmanager
 async def channel_write_lock(session: AsyncSession, channel_id: int) -> AsyncIterator[None]:
-    """Hold the right to rewrite one channel's index.
+    """Hold the exclusive right to rewrite or delete one channel.
 
     Two layers, because writers come from two places. Inside one server
-    process an :class:`asyncio.Lock` orders the coroutines. On Postgres a
-    transaction-scoped advisory lock also orders this process against
-    the others that can write the same channel: other replicas, and the
-    CLI reindex. That lock is released when ``session``'s transaction
-    ends, so callers should commit or roll back promptly after leaving
-    the block; until then another process waits, which is the point.
+    process a per-channel reader-writer lock orders coroutines: exclusive
+    callers wait for active shared holders (see :func:`channel_shared_lock`)
+    and other exclusive callers. On Postgres a transaction-scoped advisory
+    lock also orders this process against other replicas and the CLI reindex.
+    That lock is released when ``session``'s transaction ends, so callers
+    should commit or roll back promptly after leaving the block; until then
+    another process waits, which is the point.
 
     The wait can be long, so callers end the transaction of their earlier
     reads first: an open one keeps a connection of the pool all the while.
@@ -118,6 +271,20 @@ async def channel_write_lock(session: AsyncSession, channel_id: int) -> AsyncIte
                 text("SELECT pg_advisory_xact_lock(:namespace, :channel_id)"),
                 {"namespace": ADVISORY_LOCK_NAMESPACE, "channel_id": channel_id},
             )
+        yield
+
+
+@contextlib.asynccontextmanager
+async def channel_shared_lock(
+    channel_id: int, *, engine: AsyncEngine | None = None
+) -> AsyncIterator[None]:
+    """Hold a shared lock on ``channel_id`` so channel deletion waits for this work.
+
+    Multiple callers may hold it at once (for example concurrent mirror stores
+    making staged objects visible), while :func:`channel_write_lock` waits for
+    all active shared holders to finish and blocks new ones until it releases.
+    """
+    async with _process_lock(channel_id).shared(engine or get_engine()):
         yield
 
 

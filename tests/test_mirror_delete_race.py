@@ -11,6 +11,7 @@ import asyncio
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -618,3 +619,297 @@ async def test_cancel_fetches_respects_case_insensitive_storage(
     assert _disk_files(objects_dir) == []
     assert mirror._fetches == {}
     assert reports == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_mirror_stores_publish_in_parallel(
+    file_database, client, local_storage, admin_cookie, reports, monkeypatch
+):
+    """Concurrent uncached mirror fetches for one channel must publish in parallel."""
+    await _create_channel(client, admin_cookie)
+    concurrency = 8
+    in_publish = 0
+    peak = 0
+    all_in = asyncio.Event()
+    real_stage = local_storage.stage_stream
+
+    async def _barrier_stage(key, chunks, **kwargs):
+        staged = await real_stage(key, chunks, **kwargs)
+        real_publish = staged.publish
+
+        async def _barrier_publish():
+            nonlocal in_publish, peak
+            in_publish += 1
+            peak = max(peak, in_publish)
+            if in_publish == concurrency:
+                all_in.set()
+            await all_in.wait()
+            await real_publish()
+            in_publish -= 1
+
+        staged.publish = _barrier_publish
+        return staged
+
+    monkeypatch.setattr(local_storage, "stage_stream", _barrier_stage)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=f"body:{request.url.path}".encode())
+
+    paths = [f"/m/linux-64/pkg-{i}-1.0-0.conda" for i in range(concurrency)]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        mirror.set_http_client(http)
+        try:
+            async with asyncio.timeout(5):
+                responses = await asyncio.gather(*(client.get(p) for p in paths))
+        finally:
+            mirror.set_http_client(None)
+
+    assert [r.status_code for r in responses] == [200] * concurrency
+    assert peak == concurrency
+    assert len(await _listed_keys(local_storage, "m/")) == concurrency
+    assert reports == []
+
+
+@pytest.mark.asyncio
+async def test_delete_waits_for_concurrent_stores_and_blocks_new_ones(
+    file_database, client, local_storage, admin_cookie, reports, objects_dir, monkeypatch
+):
+    """Delete waits for all concurrent in-flight publishes, blocks late arrivals, and wipes all."""
+    ch = await _create_channel(client, admin_cookie)
+    first_wave = 3
+    entered: list[str] = []
+    wave_entered = asyncio.Event()
+    wave_release = asyncio.Event()
+    real_stage = local_storage.stage_stream
+
+    async def _gated_stage(key, chunks, **kwargs):
+        staged = await real_stage(key, chunks, **kwargs)
+        real_publish = staged.publish
+
+        async def _gated_publish():
+            entered.append(key)
+            if len(entered) == first_wave:
+                wave_entered.set()
+            await wave_release.wait()
+            await real_publish()
+
+        staged.publish = _gated_publish
+        return staged
+
+    monkeypatch.setattr(local_storage, "stage_stream", _gated_stage)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"DATA")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        mirror.set_http_client(http)
+        try:
+            async with asyncio.timeout(10):
+                first_tasks = [
+                    asyncio.create_task(client.get(f"/m/linux-64/pkg-{i}-1.0-0.conda"))
+                    for i in range(first_wave)
+                ]
+                await wave_entered.wait()
+
+                del_task = asyncio.create_task(
+                    client.delete("/api/channels/m", cookies={"session": admin_cookie})
+                )
+                lock = publish._process_lock(ch["id"])
+                while not getattr(lock, "_waiters", None):
+                    await asyncio.sleep(0)
+                assert not del_task.done()
+
+                # A 4th fetch arriving while delete waits must queue behind delete,
+                # never overtaking into publish().
+                late_task = asyncio.create_task(client.get("/m/linux-64/pkg-late-1.0-0.conda"))
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                assert len(entered) == first_wave
+
+                wave_release.set()
+                del_resp = await del_task
+                await asyncio.gather(*first_tasks)
+                late_resp = await late_task
+        finally:
+            mirror.set_http_client(None)
+
+    assert del_resp.status_code == 204
+    assert late_resp.status_code == 404
+    assert len(entered) == first_wave
+    assert await _listed_keys(local_storage, "m/") == []
+    assert _disk_files(objects_dir) == []
+    assert reports == []
+
+
+@pytest.mark.asyncio
+async def test_channel_shared_lock_cancelling_waiting_writer_wakes_readers(app):
+    """If a queued exclusive waiter is cancelled, queued shared readers proceed."""
+    reader_in = asyncio.Event()
+    release_reader = asyncio.Event()
+    late_reader_done = asyncio.Event()
+
+    async def first_reader() -> None:
+        async with publish.channel_shared_lock(7):
+            reader_in.set()
+            await release_reader.wait()
+
+    async def writer() -> None:
+        async with publish._process_lock(7):
+            pass
+
+    async def late_reader() -> None:
+        async with publish.channel_shared_lock(7):
+            late_reader_done.set()
+
+    async with asyncio.timeout(5):
+        r1 = asyncio.create_task(first_reader())
+        await reader_in.wait()
+
+        w = asyncio.create_task(writer())
+        while not publish._process_lock(7)._waiters:
+            await asyncio.sleep(0)
+
+        r2 = asyncio.create_task(late_reader())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not late_reader_done.is_set()
+
+        # Cancel the queued writer while r1 still holds the shared lock: r2 must wake immediately.
+        w.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await w
+        await late_reader_done.wait()
+
+        release_reader.set()
+        await asyncio.gather(r1, r2)
+
+
+def _mock_pg_engine():
+    conns: list[MagicMock] = []
+
+    async def _connect():
+        conn = MagicMock()
+        conn.execution_options = AsyncMock()
+        conn.execute = AsyncMock()
+        conn.invalidate = AsyncMock()
+        conn.close = AsyncMock()
+        conns.append(conn)
+        return conn
+
+    engine = MagicMock()
+    engine.dialect.name = "postgresql"
+    engine.connect = AsyncMock(side_effect=_connect)
+    return engine, conns
+
+
+@pytest.mark.asyncio
+async def test_channel_shared_lock_postgres_shares_one_advisory_connection(app):
+    """Concurrent shared locks on Postgres share one autocommit advisory-lock connection."""
+    engine, conns = _mock_pg_engine()
+    both_in = asyncio.Event()
+    release = asyncio.Event()
+    count = 0
+
+    async def reader() -> None:
+        nonlocal count
+        async with publish.channel_shared_lock(42, engine=engine):
+            count += 1
+            if count == 3:
+                both_in.set()
+            await release.wait()
+
+    async with asyncio.timeout(5):
+        tasks = [asyncio.create_task(reader()) for _ in range(3)]
+        await both_in.wait()
+        assert len(conns) == 1
+        lock_stmt, lock_params = conns[0].execute.await_args_list[0].args
+        assert "pg_advisory_lock_shared(:namespace, :channel_id)" in str(lock_stmt)
+        assert lock_params == {"namespace": publish.ADVISORY_LOCK_NAMESPACE, "channel_id": 42}
+        assert len(conns[0].execute.await_args_list) == 1
+
+        release.set()
+        await asyncio.gather(*tasks)
+
+    assert len(conns) == 1
+    assert len(conns[0].execute.await_args_list) == 2
+    unlock_stmt, unlock_params = conns[0].execute.await_args_list[1].args
+    assert "pg_advisory_unlock_shared(:namespace, :channel_id)" in str(unlock_stmt)
+    assert unlock_params == {"namespace": publish.ADVISORY_LOCK_NAMESPACE, "channel_id": 42}
+    conns[0].close.assert_awaited_once()
+    conns[0].invalidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_channel_shared_lock_postgres_wave_drain_unlocks_and_reacquires(app, monkeypatch):
+    """After _SHARED_WAVE_SECONDS, new readers drain the current wave so deletes are not starved."""
+    monkeypatch.setattr(publish, "_SHARED_WAVE_SECONDS", 0.0)
+    engine, conns = _mock_pg_engine()
+    r1_in = asyncio.Event()
+    r1_release = asyncio.Event()
+    r2_in = asyncio.Event()
+
+    async def first() -> None:
+        async with publish.channel_shared_lock(42, engine=engine):
+            r1_in.set()
+            await r1_release.wait()
+
+    async def second() -> None:
+        async with publish.channel_shared_lock(42, engine=engine):
+            r2_in.set()
+
+    async with asyncio.timeout(5):
+        t1 = asyncio.create_task(first())
+        await r1_in.wait()
+        t2 = asyncio.create_task(second())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        # Second reader waits for wave 1 to drain before starting wave 2.
+        assert not r2_in.is_set()
+        assert len(conns) == 1
+
+        r1_release.set()
+        await asyncio.gather(t1, t2)
+
+    assert r2_in.is_set()
+    assert len(conns) == 2
+    for conn in conns:
+        assert len(conn.execute.await_args_list) == 2
+        assert "pg_advisory_lock_shared" in str(conn.execute.await_args_list[0].args[0])
+        assert "pg_advisory_unlock_shared" in str(conn.execute.await_args_list[1].args[0])
+        conn.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_channel_shared_lock_postgres_recovers_if_acquire_or_unlock_fails(app):
+    """A failed pg_advisory_lock_shared or unlock invalidates the conn and never wedges the lock."""
+    engine, conns = _mock_pg_engine()
+    fail_first = True
+
+    async def _connect_flaky():
+        nonlocal fail_first
+        conn = MagicMock()
+        conn.execution_options = AsyncMock()
+        conn.invalidate = AsyncMock()
+        conn.close = AsyncMock()
+        if fail_first:
+            fail_first = False
+            conn.execute = AsyncMock(side_effect=OSError("db lost"))
+        else:
+            conn.execute = AsyncMock()
+        conns.append(conn)
+        return conn
+
+    engine.connect = AsyncMock(side_effect=_connect_flaky)
+
+    with pytest.raises(OSError, match="db lost"):
+        async with publish.channel_shared_lock(42, engine=engine):
+            pass
+
+    conns[0].invalidate.assert_awaited_once()
+    conns[0].close.assert_awaited_once()
+
+    # The lock must be usable again immediately after the failure.
+    async with asyncio.timeout(5), publish.channel_shared_lock(42, engine=engine):
+        pass
+    assert len(conns) == 2
+    conns[1].close.assert_awaited_once()

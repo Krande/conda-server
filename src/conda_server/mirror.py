@@ -47,7 +47,7 @@ from conda_server.metrics import (
     MIRROR_UPSTREAM_FETCHES,
 )
 from conda_server.models import Channel
-from conda_server.publish import ChannelGone, channel_write_lock
+from conda_server.publish import ChannelGone, channel_shared_lock
 from conda_server.storage import ObjectMeta, StagedObject, Storage, names_ignore_case
 from conda_server.upstream_client import UpstreamNotAllowed, new_checked_client
 from conda_server.upstream_limits import (
@@ -400,14 +400,16 @@ async def _channel_exists(session: AsyncSession, ref: _ChannelRef) -> bool:
 async def _publish_for_channel(staged: StagedObject, channel: _ChannelRef) -> None:
     """Make ``staged`` visible only if ``channel`` still exists.
 
-    Holds the channel's write lock across the check and ``publish()`` so a
+    Holds a shared channel lock across the check and ``publish()`` so
+    concurrent mirror stores for the same channel upload in parallel, while a
     concurrent channel delete either commits first (this raises ``ChannelGone``
     and leaves nothing at the key) or waits until ``publish()`` finishes (the
     wipe then removes the published object).
     """
-    async with get_sessionmaker()() as session, channel_write_lock(session, channel.id):
-        if not await _channel_exists(session, channel):
-            raise ChannelGone(f"channel {channel.name!r} was deleted")
+    async with channel_shared_lock(channel.id):
+        async with get_sessionmaker()() as session:
+            if not await _channel_exists(session, channel):
+                raise ChannelGone(f"channel {channel.name!r} was deleted")
         await staged.publish()
 
 
@@ -445,7 +447,7 @@ async def _stream_upstream_to_storage(
                 # backend and attaches the Content-Type/Disposition so Garage
                 # (S3) returns them on every GET, including presigned URLs.
                 # The object stays invisible until _publish_for_channel confirms
-                # under the channel write lock that the channel still exists.
+                # under the shared channel lock that the channel still exists.
                 staged = await storage.stage_stream(
                     key,
                     chunks,
