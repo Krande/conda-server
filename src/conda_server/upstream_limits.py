@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, cast
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 import msgpack
@@ -290,15 +291,79 @@ async def fetch_msgpack_zst(
     return SmallFile(response.status_code, content, len(blob))
 
 
+_ZSTD_END_MARKER = b"\x00conda-server-zstd-eof\xff"
+_ZSTD_END_FRAME = zstandard.ZstdCompressor(write_checksum=True).compress(_ZSTD_END_MARKER)
+
+
+class _ZstdSink:
+    """Forwards unpacked bytes to ``target``, or into ``probe`` during the end check."""
+
+    def __init__(self, target: IO[bytes]) -> None:
+        self._target = target
+        self.probe: bytearray | None = None
+
+    def write(self, data: bytes) -> int:
+        if self.probe is not None:
+            if len(self.probe) + len(data) > len(_ZSTD_END_MARKER):
+                raise zstandard.ZstdError("unexpected output at end of zstd stream")
+            self.probe += data
+            return len(data)
+        return self._target.write(data)
+
+
+class _ZstdWriter:
+    """Unpacks a zstd stream into ``target`` and verifies at EOF that the frame finished.
+
+    ``stream_writer`` unpacks in bounded pieces (128 KiB), unlike ``decompressobj``,
+    but does not report a truncated frame on close. ``finish`` feeds a small
+    valid frame with a checksum one byte at a time: at a frame boundary it
+    decodes to the known marker; mid-frame it fails or produces other bytes.
+    """
+
+    def __init__(self, target: IO[bytes]) -> None:
+        self._sink = _ZstdSink(target)
+        self._writer = zstandard.ZstdDecompressor().stream_writer(
+            cast(IO[bytes], self._sink), closefd=False
+        )
+        self._received = 0
+
+    def write(self, part: bytes) -> int:
+        self._received += len(part)
+        return self._writer.write(part)
+
+    def finish(self, name: str) -> None:
+        if not self._received:
+            raise UpstreamAnswerRefused(f"the upstream's {name} is malformed")
+        self._sink.probe = bytearray()
+        try:
+            for i in range(len(_ZSTD_END_FRAME)):
+                self._writer.write(_ZSTD_END_FRAME[i : i + 1])
+        except zstandard.ZstdError as exc:
+            raise UpstreamAnswerRefused(
+                f"the upstream's {name} ends in the middle of its zstd data"
+            ) from exc
+        if bytes(self._sink.probe) != _ZSTD_END_MARKER:
+            raise UpstreamAnswerRefused(
+                f"the upstream's {name} ends in the middle of its zstd data"
+            )
+
+
 def _unpack_zst(blob: bytes, name: str, limit: int) -> bytes:
     unpacked = bytearray()
+
+    class _BoundedBuffer:
+        def write(self, data: bytes) -> int:
+            if len(unpacked) + len(data) > limit:
+                raise UpstreamTooLarge(name, limit, "bytes unpacked")
+            unpacked.extend(data)
+            return len(data)
+
     # Not ``decompress()``: that needs the content size in the frame header,
     # and rattler-index writes frames without it.
-    with malformed(name), zstandard.ZstdDecompressor().stream_reader(blob) as reader:
-        while data := reader.read(min(CHUNK, limit + 1 - len(unpacked))):
-            unpacked += data
-            if len(unpacked) > limit:
-                raise UpstreamTooLarge(name, limit, "bytes unpacked")
+    writer = _ZstdWriter(cast(IO[bytes], _BoundedBuffer()))
+    with malformed(name):
+        writer.write(blob)
+        writer.finish(name)
     return bytes(unpacked)
 
 
@@ -384,6 +449,42 @@ class ShardsIndex:
     # ``info.shards_base_url`` as the upstream wrote it. Unchecked: a search
     # doesn't use it, so a bad one must not fail there.
     shards_base_url: Any
+
+
+def resolve_shards_base_url(upstream_url: str, subdir: str, shards_base_url: Any) -> str:
+    """Base directory URL for a subdir's CEP-16 shards, ending with ``/``.
+
+    ``shards_base_url`` is relative to the index, so to the subdir, or
+    absolute, possibly on another host. Absent or empty means the subdir
+    itself. As in rattler, it names a directory with or without a trailing
+    slash.
+
+    It comes from the upstream, so only http(s) with a host is accepted.
+    Whether the host may be contacted is up to the upstream client.
+    """
+    subdir_url = f"{upstream_url.rstrip('/')}/{subdir}/"
+    try:
+        raw = b"" if shards_base_url is None else shards_base_url
+        if not isinstance(raw, bytes):
+            raise TypeError("shards_base_url must be bytes")
+        parts = urlsplit(urljoin(subdir_url, raw.decode("utf-8")))
+        netloc = parts.netloc
+        if netloc != urlsplit(subdir_url).netloc:
+            # Credentials are only ever the ones in the user's own URL.
+            netloc = netloc.rpartition("@")[2]
+        path = parts.path.removesuffix("/") + "/"
+        url = httpx.URL(urlunsplit((parts.scheme, netloc, path, "", "")))
+        usable = url.scheme in ("http", "https") and bool(url.host)
+    except (AttributeError, TypeError, ValueError, httpx.InvalidURL):
+        usable = False
+    if not usable:
+        raise UpstreamAnswerRefused("upstream shards index has an invalid shards_base_url")
+    return str(url)
+
+
+def shard_url(upstream_url: str, subdir: str, shards_base_url: Any, sha_hex: str) -> str:
+    """URL of a shard, given the index's ``info.shards_base_url``."""
+    return f"{resolve_shards_base_url(upstream_url, subdir, shards_base_url)}{sha_hex}.msgpack.zst"
 
 
 def read_shards_index(raw: bytes, name: str) -> ShardsIndex:
@@ -478,14 +579,13 @@ async def download_repodata(
     with path.open("wb") as file:
         out = LimitedFile(file, name, REPODATA_BYTES, disk)
         # Passes on what it unpacks in pieces of 128 KiB.
-        unpack = (
-            zstandard.ZstdDecompressor().stream_writer(cast(IO[bytes], out), closefd=False)
-            if name.endswith(".zst")
-            else out
-        )
+        zstd_writer = _ZstdWriter(cast(IO[bytes], out)) if name.endswith(".zst") else None
+        sink: _ZstdWriter | LimitedFile = zstd_writer if zstd_writer is not None else out
         async for part in read_body(response, name, REPODATA_BYTES):
             with malformed(name):
-                await asyncio.to_thread(unpack.write, part)
+                await asyncio.to_thread(sink.write, part)
+        if zstd_writer is not None:
+            await asyncio.to_thread(zstd_writer.finish, name)
     entries.take(await asyncio.to_thread(_count_entries, path, name))
 
 
