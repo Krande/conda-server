@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
-from contextlib import asynccontextmanager
+import sqlite3
+import time
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 import pytest
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from conda_server import db
 from conda_server.api import health as health_api
@@ -170,3 +175,244 @@ def test_helm_deployment_probes_use_ready_and_health():
     liveness = re.search(r"livenessProbe:\s*\n\s*httpGet:\s*\{\s*path:\s*(\S+?),", text)
     assert readiness is not None and readiness.group(1) == "/ready"
     assert liveness is not None and liveness.group(1) == "/health"
+
+
+@pytest.mark.asyncio
+async def test_ready_returns_503_within_timeout_when_close_hangs(client, monkeypatch):
+    """A shielded close() (as in SQLAlchemy's AsyncConnection.__aexit__) must not delay /ready."""
+    release_close = asyncio.Event()
+
+    class ShieldedHungCloseConn:
+        async def execute(self, stmt):
+            await asyncio.Event().wait()
+
+        async def close(self):
+            await release_close.wait()
+
+    class ShieldedConnCM:
+        def __init__(self):
+            self._conn = ShieldedHungCloseConn()
+
+        async def __aenter__(self):
+            return self._conn
+
+        async def __aexit__(self, *args):
+            task = asyncio.create_task(self._conn.close())
+            await asyncio.shield(task)
+
+    class ShieldedEngine:
+        def connect(self):
+            return ShieldedConnCM()
+
+    monkeypatch.setattr(db, "_engine", ShieldedEngine())
+    monkeypatch.setattr(health_api, "READY_TIMEOUT_SECONDS", 0.05)
+
+    try:
+        t0 = time.monotonic()
+        response = await asyncio.wait_for(client.get("/ready"), timeout=0.6)
+        elapsed = time.monotonic() - t0
+        assert response.status_code == 503
+        assert response.json()["status"] == "not ready"
+        assert elapsed < 0.5
+    finally:
+        release_close.set()
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_ready_returns_503_within_timeout_on_locked_sqlite(client, tmp_path, monkeypatch):
+    """A SQLite DB locked with an exclusive lock and large ?timeout= must still fail within /ready's deadline."""
+    db_path = tmp_path / "locked.sqlite"
+    blocker = sqlite3.connect(db_path)
+    blocker.execute("CREATE TABLE t (x INT)")
+    blocker.commit()
+    blocker.execute("BEGIN EXCLUSIVE")
+
+    await db.dispose_engine()
+    db.configure_engine(f"sqlite+aiosqlite:///{db_path}?timeout=30")
+    monkeypatch.setattr(health_api, "READY_TIMEOUT_SECONDS", 0.15)
+
+    try:
+        t0 = time.monotonic()
+        response = await asyncio.wait_for(client.get("/ready"), timeout=1.5)
+        elapsed = time.monotonic() - t0
+        assert response.status_code == 503
+        assert response.json()["status"] == "not ready"
+        assert elapsed < 1.0
+    finally:
+        blocker.rollback()
+        blocker.close()
+
+    # Once the lock is released, /ready recovers.
+    recovered = await client.get("/ready")
+    assert recovered.status_code == 200
+    assert recovered.json() == {"status": "ready"}
+
+
+@pytest.mark.asyncio
+async def test_ready_returns_503_within_timeout_on_hung_postgres_socket(client, monkeypatch):
+    """A hung TCP endpoint (accepts without replying) must answer 503 within /ready's timeout."""
+    stop = asyncio.Event()
+
+    async def silent_server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await stop.wait()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(silent_server, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    await db.dispose_engine()
+    db.configure_engine(f"postgresql+asyncpg://user:pass@127.0.0.1:{port}/db")
+    monkeypatch.setattr(health_api, "READY_TIMEOUT_SECONDS", 0.15)
+
+    try:
+        t0 = time.monotonic()
+        response = await asyncio.wait_for(client.get("/ready"), timeout=1.5)
+        elapsed = time.monotonic() - t0
+        assert response.status_code == 503
+        assert response.json()["status"] == "not ready"
+        assert elapsed < 1.0
+
+        live = await client.get("/health")
+        assert live.status_code == 200
+    finally:
+        stop.set()
+        await db.dispose_engine()
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_ready_stays_200_when_all_15_pool_connections_are_busy(client, tmp_path, monkeypatch):
+    """Exhausting the 15-connection application pool must not make /ready report not ready."""
+    db_path = tmp_path / "busy.sqlite"
+    pooled = create_async_engine(
+        f"sqlite+aiosqlite:///{db_path}",
+        poolclass=AsyncAdaptedQueuePool,
+        pool_size=5,
+        max_overflow=10,
+        pool_timeout=0.1,
+    )
+    monkeypatch.setattr(db, "_engine", pooled)
+    monkeypatch.setattr(health_api, "READY_TIMEOUT_SECONDS", 0.2)
+
+    try:
+        async with AsyncExitStack() as stack:
+            for _ in range(15):
+                await stack.enter_async_context(pooled.connect())
+
+            # Confirm the application pool itself is completely saturated.
+            with pytest.raises(SATimeoutError):
+                async with pooled.connect():
+                    pass
+
+            # Three consecutive readiness probes must all succeed.
+            for _ in range(3):
+                resp = await client.get("/ready")
+                assert resp.status_code == 200
+                assert resp.json() == {"status": "ready"}
+    finally:
+        await db.dispose_engine()
+        await pooled.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ready_stays_200_when_all_15_postgres_connections_are_busy(client, monkeypatch):
+    """Same busy-pool guarantee against a real Postgres instance when configured."""
+    pg_url = os.environ.get("CONDA_SERVER_TEST_POSTGRES_URL")
+    if not pg_url:
+        pytest.skip("CONDA_SERVER_TEST_POSTGRES_URL not set")
+
+    await db.dispose_engine()
+    pooled = create_async_engine(pg_url, pool_size=5, max_overflow=10, pool_timeout=0.2)
+    monkeypatch.setattr(db, "_engine", pooled)
+    monkeypatch.setattr(health_api, "READY_TIMEOUT_SECONDS", 0.5)
+
+    try:
+        async with AsyncExitStack() as stack:
+            for _ in range(15):
+                await stack.enter_async_context(pooled.connect())
+
+            with pytest.raises(SATimeoutError):
+                async with pooled.connect():
+                    pass
+
+            for _ in range(3):
+                resp = await client.get("/ready")
+                assert resp.status_code == 200
+                assert resp.json() == {"status": "ready"}
+    finally:
+        await db.dispose_engine()
+        await pooled.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ready_coalesces_concurrent_probes_and_caps_stuck_probes(client, monkeypatch):
+    """Concurrent /ready calls share one in-flight probe, and stuck cleanups are bounded."""
+    gate = asyncio.Event()
+    calls = 0
+
+    class SlowConn:
+        async def execute(self, stmt):
+            await gate.wait()
+
+    class CountingEngine:
+        @asynccontextmanager
+        async def connect(self):
+            nonlocal calls
+            calls += 1
+            yield SlowConn()
+
+    monkeypatch.setattr(db, "_engine", CountingEngine())
+    monkeypatch.setattr(health_api, "READY_TIMEOUT_SECONDS", 1.0)
+
+    tasks = [asyncio.create_task(client.get("/ready")) for _ in range(5)]
+    await asyncio.sleep(0.02)
+    gate.set()
+    responses = await asyncio.gather(*tasks)
+    assert all(r.status_code == 200 for r in responses)
+    assert calls == 1
+
+    # Now verify stuck cleanups are capped by MAX_STUCK_PROBES and recover once released.
+    release_stuck = asyncio.Event()
+    stuck_calls = 0
+
+    class StuckConn:
+        async def execute(self, stmt):
+            await asyncio.Event().wait()
+
+        async def close(self):
+            await release_stuck.wait()
+
+    class StuckCM:
+        def __init__(self):
+            self._conn = StuckConn()
+
+        async def __aenter__(self):
+            return self._conn
+
+        async def __aexit__(self, *args):
+            t = asyncio.create_task(self._conn.close())
+            await asyncio.shield(t)
+
+    class StuckEngine:
+        def connect(self):
+            nonlocal stuck_calls
+            stuck_calls += 1
+            return StuckCM()
+
+    monkeypatch.setattr(db, "_engine", StuckEngine())
+    monkeypatch.setattr(health_api, "READY_TIMEOUT_SECONDS", 0.03)
+    monkeypatch.setattr(db, "MAX_STUCK_PROBES", 2)
+
+    try:
+        # First 2 probes spawn stuck tasks; the 3rd must fail fast without spawning another.
+        for _ in range(3):
+            resp = await asyncio.wait_for(client.get("/ready"), timeout=0.5)
+            assert resp.status_code == 503
+        assert stuck_calls == 2
+    finally:
+        release_stuck.set()
+        await asyncio.sleep(0.02)
