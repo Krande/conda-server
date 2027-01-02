@@ -32,8 +32,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import cast
 
-from sqlalchemy import func, select
+from sqlalchemy import Table, bindparam, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from conda_server.indexer import capture_about
@@ -42,6 +43,31 @@ from conda_server.models import Channel, Package, PackageVersion
 from conda_server.storage import Storage
 
 log = get_logger(__name__)
+
+_PV = cast(Table, PackageVersion.__table__)
+
+#: Core UPDATE rather than ORM flush so a version deleted between the initial
+#: SELECT and commit is silently skipped on both SQLite and Postgres instead of
+#: raising ``StaleDataError``. Matching ``package_id``, ``subdir``, and
+#: ``filename`` alongside ``id`` also guards against SQLite reusing a deleted
+#: primary key for a different version before commit.
+_UPDATE_ABOUT = (
+    update(_PV)
+    .where(
+        _PV.c.id == bindparam("b_id"),
+        _PV.c.package_id == bindparam("b_package_id"),
+        _PV.c.subdir == bindparam("b_subdir"),
+        _PV.c.filename == bindparam("b_filename"),
+    )
+    .values(
+        doc_url=bindparam("b_doc_url"),
+        home=bindparam("b_home"),
+        dev_url=bindparam("b_dev_url"),
+        summary=bindparam("b_summary"),
+        description=bindparam("b_description"),
+        about_fetched_at=bindparam("b_about_fetched_at"),
+    )
+)
 
 #: Rows to process before committing. Small enough that a killed run
 #: loses only a few archive reads, large enough that the commit itself
@@ -81,8 +107,40 @@ class BackfillStats:
         return self.inspected + self.failed
 
 
+@dataclass(frozen=True, slots=True)
+class _Target:
+    id: int
+    package_id: int
+    subdir: str
+    filename: str
+    size: int | None
+
+    @property
+    def identity(self) -> tuple[int, int, str, str]:
+        return (self.id, self.package_id, self.subdir, self.filename)
+
+
 def _has_metadata(row: PackageVersion) -> bool:
     return any((row.doc_url, row.home, row.dev_url, row.summary, row.description))
+
+
+async def _live_identities(
+    session: AsyncSession, targets: list[_Target]
+) -> set[tuple[int, int, str, str]]:
+    """Return the ``(id, package_id, subdir, filename)`` keys that still exist."""
+    if not targets:
+        return set()
+    rows = (
+        await session.execute(
+            select(
+                PackageVersion.id,
+                PackageVersion.package_id,
+                PackageVersion.subdir,
+                PackageVersion.filename,
+            ).where(PackageVersion.id.in_([t.id for t in targets]))
+        )
+    ).all()
+    return {(r.id, r.package_id, r.subdir, r.filename) for r in rows}
 
 
 async def count_pending(session: AsyncSession, channel: Channel) -> int:
@@ -122,11 +180,23 @@ async def backfill_about_batch(
     row can be updated; it is not called per row, because that would put
     a database write in front of every archive read.
 
+    Versions deleted while the pass is running are skipped rather than
+    aborting the batch, so surviving rows in the same and later chunks are
+    still saved.
+
     Returns what the pass did. ``hit_limit`` tells the caller whether
     running again would find more work.
     """
+    channel_name = channel.name
+    prefix = channel.storage_prefix.strip("/")
     stmt = (
-        select(PackageVersion)
+        select(
+            PackageVersion.id,
+            PackageVersion.package_id,
+            PackageVersion.subdir,
+            PackageVersion.filename,
+            PackageVersion.size,
+        )
         .join(Package, PackageVersion.package_id == Package.id)
         .where(Package.channel_id == channel.id)
         .order_by(PackageVersion.id)
@@ -135,38 +205,98 @@ async def backfill_about_batch(
     if not force:
         stmt = stmt.where(PackageVersion.about_fetched_at.is_(None))
 
-    rows = list((await session.execute(stmt)).scalars())
-    stats = BackfillStats(hit_limit=len(rows) == limit)
-    if not rows:
+    targets = [
+        _Target(r.id, r.package_id, r.subdir, r.filename, r.size)
+        for r in (await session.execute(stmt)).all()
+    ]
+    stats = BackfillStats(hit_limit=len(targets) == limit)
+    if not targets:
         return stats
 
-    prefix = channel.storage_prefix.strip("/")
     sem = asyncio.Semaphore(max(1, concurrency))
 
-    async def _one(row: PackageVersion) -> None:
+    async def _one(target: _Target) -> tuple[_Target, PackageVersion | None]:
+        # Transient instance, never attached to `session`: capture_about writes
+        # the parsed fields onto it, and we persist via Core UPDATE below.
+        scratch = PackageVersion(
+            id=target.id,
+            package_id=target.package_id,
+            subdir=target.subdir,
+            filename=target.filename,
+            size=target.size,
+        )
         async with sem:
-            # capture_about mutates the row in place; it never raises,
-            # returning False for a fetch it could not complete.
-            if await capture_about(storage, prefix, row):
-                stats.inspected += 1
-                if _has_metadata(row):
-                    stats.with_metadata += 1
-            else:
-                stats.failed += 1
+            if await capture_about(storage, prefix, scratch):
+                return target, scratch
+            return target, None
 
     # Chunked rather than one big gather: the commit boundary is what
     # makes the pass resumable, and gathering everything would put that
     # boundary at the end again.
-    for start in range(0, len(rows), _COMMIT_EVERY):
-        chunk = rows[start : start + _COMMIT_EVERY]
-        await asyncio.gather(*(_one(row) for row in chunk))
+    for start in range(0, len(targets), _COMMIT_EVERY):
+        chunk = targets[start : start + _COMMIT_EVERY]
+        results = await asyncio.gather(*(_one(target) for target in chunk))
+
+        stamped = [(t, scratch) for t, scratch in results if scratch is not None]
+        failed = [t for t, scratch in results if scratch is None]
+
+        updated_all = False
+        updated_none = False
+        if stamped:
+            params = [
+                {
+                    "b_id": t.id,
+                    "b_package_id": t.package_id,
+                    "b_subdir": t.subdir,
+                    "b_filename": t.filename,
+                    "b_doc_url": s.doc_url,
+                    "b_home": s.home,
+                    "b_dev_url": s.dev_url,
+                    "b_summary": s.summary,
+                    "b_description": s.description,
+                    "b_about_fetched_at": s.about_fetched_at,
+                }
+                for t, s in stamped
+            ]
+            res = await session.execute(
+                _UPDATE_ABOUT,
+                params[0] if len(params) == 1 else params,
+            )
+            rowcount = getattr(res, "rowcount", None)
+            if rowcount == len(stamped):
+                updated_all = True
+            elif rowcount == 0:
+                updated_none = True
+
+        # Only query surviving rows when needed: failed fetches (to distinguish
+        # a live missing archive from a deleted version) or a partial/unknown
+        # UPDATE rowcount (deleted rows in a SQLite chunk, or asyncpg
+        # executemany where rowcount is -1).
+        need_live: list[_Target] = []
+        if stamped and not updated_all and not updated_none:
+            need_live.extend(t for t, _ in stamped)
+        if failed:
+            need_live.extend(failed)
+
+        live = await _live_identities(session, need_live) if need_live else set()
+
+        for t, s in stamped:
+            if updated_all or (not updated_none and t.identity in live):
+                stats.inspected += 1
+                if _has_metadata(s):
+                    stats.with_metadata += 1
+
+        for t in failed:
+            if t.identity in live:
+                stats.failed += 1
+
         await session.commit()
         if on_progress is not None:
             await on_progress(stats)
 
     log.info(
         "about.backfill_batch",
-        channel=channel.name,
+        channel=channel_name,
         inspected=stats.inspected,
         with_metadata=stats.with_metadata,
         failed=stats.failed,
