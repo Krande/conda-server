@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from conda_server.db import get_engine, get_sessionmaker
 from conda_server.issue_report import report_exception
 from conda_server.logging import get_logger
+from conda_server.mirror import cancel_fetches
 from conda_server.models import Channel, ChannelStorageWipe
 from conda_server.storage import get_storage, names_ignore_case
 
@@ -225,6 +226,7 @@ async def _wipe(wipe_id: int, lock_conn: AsyncConnection | None) -> None:
         # keys with such segments, so nothing was ever stored there.
         log.warning("channel.storage_wipe_skipped", channel=wipe.channel_name, reason="invalid")
     else:
+        await cancel_fetches(prefix)
         deleted = await get_storage().delete_prefix(prefix + "/", may_delete=may_delete)
 
     done = delete(ChannelStorageWipe).where(ChannelStorageWipe.id == wipe_id)

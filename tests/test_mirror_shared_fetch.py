@@ -53,10 +53,10 @@ class GatedStorage(ObstoreStorage):
             await self._all_in.wait()
         return meta
 
-    async def put_stream(self, key, chunks, **kwargs):
+    async def stage_stream(self, key, chunks, **kwargs):
         if self.put_error is not None:
             raise self.put_error
-        return await super().put_stream(key, chunks, **kwargs)
+        return await super().stage_stream(key, chunks, **kwargs)
 
 
 class Body(httpx.AsyncByteStream):
@@ -383,7 +383,8 @@ async def test_channel_deleted_during_a_fetch(client, storage, upstream):
         await session.execute(delete(Channel))
         await session.commit()
     upstream.release.set()
-    assert [r.content for r in await asyncio.gather(*requests)] == [b"body"] * 2
+    assert [r.status_code for r in await asyncio.gather(*requests)] == [404] * 2
+    assert await storage.head(PACKAGE.lstrip("/")) is None
     assert (await client.get(PACKAGE)).status_code == 404
     assert len(upstream.calls) == 1
 

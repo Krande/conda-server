@@ -31,8 +31,11 @@ import time
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 
 import httpx
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from conda_server.config import get_settings
 from conda_server.issue_report import report_exception
@@ -43,7 +46,8 @@ from conda_server.metrics import (
     MIRROR_UPSTREAM_FETCHES,
 )
 from conda_server.models import Channel
-from conda_server.storage import ObjectMeta, ObstoreStorage, Storage
+from conda_server.publish import ChannelGone, channel_shared_lock
+from conda_server.storage import ObjectMeta, StagedObject, Storage, names_ignore_case
 from conda_server.upstream_client import UpstreamNotAllowed, new_checked_client
 from conda_server.upstream_limits import (
     CONNECTIONS,
@@ -93,10 +97,36 @@ log = get_logger(__name__)
 _MISSING = (404, 410)
 
 
+@dataclass(frozen=True)
+class _ChannelRef:
+    """Plain identity of a mirror channel, safe to keep past the caller's session."""
+
+    id: int
+    name: str
+    storage_prefix: str
+    created_at: datetime | None
+
+
+def _channel_ref(channel: Channel) -> _ChannelRef:
+    return _ChannelRef(
+        id=channel.id,
+        name=channel.name,
+        storage_prefix=channel.storage_prefix,
+        created_at=channel.created_at,
+    )
+
+
+def _prefix_key(prefix: str) -> str:
+    norm = prefix.strip("/")
+    return norm.casefold() if names_ignore_case() else norm
+
+
 @dataclass
 class _Fetch:
     task: asyncio.Task[bool]
+    storage_prefix: str
     waiters: int = 0
+    channel_deleted: bool = False
 
 
 # Fetches in progress by (channel id, storage key, upstream URL).
@@ -110,6 +140,7 @@ class _FailedRefresh:
     # Of the copy that is served instead. A copy with another time was stored
     # since, maybe by another process, and expires as usual.
     last_modified: float | None
+    storage_prefix: str
 
 
 # Repodata whose last refresh failed while there was a cached copy, oldest failure first.
@@ -163,17 +194,41 @@ async def shutdown() -> None:
             await client.aclose()
 
 
+async def cancel_fetches(storage_prefix: str) -> None:
+    """Stop fetches in progress for ``storage_prefix`` and wait for them to abort.
+
+    Called before a deleted channel's storage prefix is wiped so no in-process
+    fetch can keep writing into it.
+    """
+    target = _prefix_key(storage_prefix)
+    for fetch_id, entry in list(_failed_refreshes.items()):
+        if _prefix_key(entry.storage_prefix) == target:
+            _failed_refreshes.pop(fetch_id, None)
+    tasks: list[asyncio.Task[bool]] = []
+    for fetch in list(_fetches.values()):
+        if _prefix_key(fetch.storage_prefix) == target:
+            fetch.channel_deleted = True
+            fetch.task.cancel()
+            tasks.append(fetch.task)
+    if tasks:
+        await asyncio.wait(tasks, timeout=_SHUTDOWN_GRACE)
+
+
 def _fetch_in_progress(fetch_id: _FetchId) -> _Fetch | None:
     fetch = _fetches.get(fetch_id)
     # Without waiters it has been cancelled; done, it is about to be removed.
-    if fetch is None or not fetch.waiters or fetch.task.done():
+    if fetch is None or not fetch.waiters or fetch.task.done() or fetch.channel_deleted:
         return None
     return fetch
 
 
-def _start_fetch(fetch_id: _FetchId, start: Callable[[], Coroutine[None, None, bool]]) -> _Fetch:
+def _start_fetch(
+    fetch_id: _FetchId,
+    storage_prefix: str,
+    start: Callable[[], Coroutine[None, None, bool]],
+) -> _Fetch:
     """Start a fetch. The caller has to count a waiter before it awaits anything."""
-    fetch = _Fetch(asyncio.create_task(start()))
+    fetch = _Fetch(asyncio.create_task(start()), storage_prefix=storage_prefix)
     _fetches[fetch_id] = fetch
 
     def _ended(task: asyncio.Task[bool]) -> None:
@@ -188,7 +243,9 @@ def _start_fetch(fetch_id: _FetchId, start: Callable[[], Coroutine[None, None, b
 
 
 async def _share_fetch(
-    fetch_id: _FetchId, start: Callable[[], Coroutine[None, None, bool]]
+    fetch_id: _FetchId,
+    storage_prefix: str,
+    start: Callable[[], Coroutine[None, None, bool]],
 ) -> bool:
     """Wait for the fetch in progress under ``fetch_id``, starting it if there is none.
 
@@ -200,7 +257,7 @@ async def _share_fetch(
     fills the cache for the client's next try; a request is cancelled when
     the server stops, and then nobody is left to fetch for.
     """
-    fetch = _fetch_in_progress(fetch_id) or _start_fetch(fetch_id, start)
+    fetch = _fetch_in_progress(fetch_id) or _start_fetch(fetch_id, storage_prefix, start)
     fetch.waiters += 1
     try:
         await asyncio.wait({fetch.task})
@@ -210,10 +267,16 @@ async def _share_fetch(
             fetch.task.cancel()
             # Until the write is aborted.
             await asyncio.wait({fetch.task})
+    if fetch.channel_deleted and fetch.task.cancelled():
+        return False
     return fetch.task.result()
 
 
-def _fetch_unwatched(fetch_id: _FetchId, start: Callable[[], Coroutine[None, None, bool]]) -> None:
+def _fetch_unwatched(
+    fetch_id: _FetchId,
+    storage_prefix: str,
+    start: Callable[[], Coroutine[None, None, bool]],
+) -> None:
     """Start the fetch unless it is in progress, and don't wait for it.
 
     Requests may still join it. It runs until it ends or ``shutdown`` cancels it.
@@ -233,7 +296,7 @@ def _fetch_unwatched(fetch_id: _FetchId, start: Callable[[], Coroutine[None, Non
             raise
 
     # A waiter that never leaves: without one the fetch would count as cancelled.
-    _start_fetch(fetch_id, reporting).waiters += 1
+    _start_fetch(fetch_id, storage_prefix, reporting).waiters += 1
 
 
 def _mirror_key(channel: Channel, subdir: str, filename: str) -> str:
@@ -319,69 +382,113 @@ def _upstream_headers_for(filename: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+async def _channel_exists(conn: AsyncConnection, ref: _ChannelRef) -> bool:
+    """Whether ``ref`` still names the same channel row in the database."""
+    columns = (Channel.id, Channel.name, Channel.storage_prefix, Channel.created_at)
+    row = (await conn.execute(select(*columns).where(Channel.id == ref.id))).one_or_none()
+    if row is None:
+        return False
+    return (row.id, row.name, row.storage_prefix, row.created_at) == (
+        ref.id,
+        ref.name,
+        ref.storage_prefix,
+        ref.created_at,
+    )
+
+
+async def _publish_for_channel(staged: StagedObject, channel: _ChannelRef) -> None:
+    """Make ``staged`` visible only if ``channel`` still exists.
+
+    Holds a shared channel lock across the check and ``publish()`` so
+    concurrent mirror stores for the same channel upload in parallel, while a
+    concurrent channel delete either commits first (this raises ``ChannelGone``
+    and leaves nothing at the key) or waits until ``publish()`` finishes (the
+    wipe then removes the published object).
+
+    The channel check runs on the connection already holding the Postgres
+    advisory lock (via ``use_conn``) so holding shared locks across many
+    channels never requests a second connection from the pool.
+    """
+    async with channel_shared_lock(channel.id) as use_conn:
+        async with use_conn() as conn:
+            exists = await _channel_exists(conn, channel)
+        if not exists:
+            raise ChannelGone(f"channel {channel.name!r} was deleted")
+        await staged.publish()
+
+
 async def _stream_upstream_to_storage(
-    url: str, storage: Storage, key: str, filename: str
+    url: str, storage: Storage, channel: _ChannelRef, key: str, filename: str
 ) -> int | None:
     """Pipe an upstream response straight into object storage.
 
     Returns the number of bytes written, or None when the upstream doesn't
     have the file (404 or 410). Raises ``UpstreamUnavailable`` on any other
-    status than 200, on a transport error and on a refused redirect, and
+    status than 200, on a transport error and on a refused redirect,
     ``UpstreamAnswerRefused`` for an answer that ``read_body`` doesn't take,
-    such as one over ``mirror.max_file_bytes``. All of these are the upstream's
-    trouble: logged, not reported. Any other exception is a failure to store
-    the file, and is reported.
+    such as one over ``mirror.max_file_bytes``, and ``ChannelGone`` if the
+    channel was deleted before the staged object could be published. All of
+    these are logged or handled without reporting. Any other exception is a
+    failure to store the file, and is reported.
 
     Memory usage is bounded to a few ``upstream_limits.CHUNK`` per in-flight
     request, whatever the size of the file.
     """
     limit = get_settings().mirror.max_file_bytes
     content_type, content_disposition = _upstream_headers_for(filename)
+    staged: StagedObject | None = None
     try:
-        async with _open_mirror("GET", url) as response:
-            if response.status_code in _MISSING:
-                return None
-            if response.status_code != 200:
-                log.warning("mirror.fetch_status", url=url, status=response.status_code)
-                raise UpstreamUnavailable(url)
+        try:
+            async with _open_mirror("GET", url) as response:
+                if response.status_code in _MISSING:
+                    return None
+                if response.status_code != 200:
+                    log.warning("mirror.fetch_status", url=url, status=response.status_code)
+                    raise UpstreamUnavailable(url)
 
-            chunks = read_body(response, filename, limit)
-            # put_stream keeps peak memory at a chunk regardless of
-            # backend and attaches the Content-Type/Disposition so Garage
-            # (S3) returns them on every GET, including presigned URLs.
-            if isinstance(storage, ObstoreStorage):
-                return await storage.put_stream(
+                chunks = read_body(response, filename, limit)
+                # stage_stream keeps peak memory at a chunk regardless of
+                # backend and attaches the Content-Type/Disposition so Garage
+                # (S3) returns them on every GET, including presigned URLs.
+                # The object stays invisible until _publish_for_channel confirms
+                # under the shared channel lock that the channel still exists.
+                staged = await storage.stage_stream(
                     key,
                     chunks,
                     content_type=content_type,
                     content_disposition=content_disposition,
                 )
-            # Test fakes / in-memory Storage: buffered path.
-            buffer = bytearray()
-            async for chunk in chunks:
-                buffer.extend(chunk)
-            await storage.put(key, bytes(buffer))
-            return len(buffer)
-    except UpstreamAnswerRefused as exc:
-        log.warning("mirror.fetch_refused", url=url, error=str(exc))
-        raise
-    except httpx.HTTPError as exc:
-        log.warning("mirror.fetch_error", url=url, error=str(exc))
-        raise UpstreamUnavailable(url) from exc
-    except UpstreamUnavailable:
-        raise
-    except Exception as exc:
-        # Storing what the upstream sent failed. Reported as a mirror
-        # fetch (the request that triggered it then won't report it again).
-        report_exception(exc, kind="mirror", where="mirror fetch")
+        except UpstreamAnswerRefused as exc:
+            log.warning("mirror.fetch_refused", url=url, error=str(exc))
+            raise
+        except httpx.HTTPError as exc:
+            log.warning("mirror.fetch_error", url=url, error=str(exc))
+            raise UpstreamUnavailable(url) from exc
+        except UpstreamUnavailable:
+            raise
+
+        await _publish_for_channel(staged, channel)
+        size = staged.size
+        staged = None
+        return size
+    except BaseException as exc:
+        if staged is not None:
+            await staged.abort()
+        if isinstance(exc, Exception) and not isinstance(
+            exc, (UpstreamUnavailable, UpstreamAnswerRefused, ChannelGone)
+        ):
+            # Storing what the upstream sent failed. Reported as a mirror
+            # fetch (the request that triggered it then won't report it again).
+            report_exception(exc, kind="mirror", where="mirror fetch")
         raise
 
 
 async def fetch_package(storage: Storage, channel: Channel, subdir: str, filename: str) -> bool:
     """Fetch a package from upstream, caching forever. Returns True on success,
-    False when the upstream doesn't have it; raises ``UpstreamUnavailable`` when
-    the fetch failed and ``UpstreamAnswerRefused`` when the file is over the limit.
-    Concurrent calls for the same file share one fetch and its outcome.
+    False when the upstream doesn't have it or the channel was deleted; raises
+    ``UpstreamUnavailable`` when the fetch failed and ``UpstreamAnswerRefused``
+    when the file is over the limit. Concurrent calls for the same file share
+    one fetch and its outcome.
 
     The bytes never land in memory as a single blob — they're streamed from
     httpx straight into obstore. The caller is expected to serve them via
@@ -392,31 +499,35 @@ async def fetch_package(storage: Storage, channel: Channel, subdir: str, filenam
         return False
     key = _mirror_key(channel, subdir, filename)
     # The fetch may outlive the caller's database session: only plain values.
-    channel_name = channel.name
+    ref = _channel_ref(channel)
     return await _share_fetch(
-        (channel.id, key, url),
-        lambda: _download_package(storage, channel_name, url, key, filename),
+        (ref.id, key, url),
+        ref.storage_prefix,
+        lambda: _download_package(storage, ref, url, key, filename),
     )
 
 
 async def _download_package(
-    storage: Storage, channel_name: str, url: str, key: str, filename: str
+    storage: Storage, channel: _ChannelRef, url: str, key: str, filename: str
 ) -> bool:
     # A fetch may have ended between the caller's look at the cache and now.
     if await storage.head(key) is not None:
         return True
     kind = _package_kind(filename)
     try:
-        written = await _stream_upstream_to_storage(url, storage, key, filename)
+        written = await _stream_upstream_to_storage(url, storage, channel, key, filename)
+    except ChannelGone:
+        log.info("mirror.fetch_channel_deleted", channel=channel.name, key=key)
+        return False
     except (UpstreamUnavailable, UpstreamAnswerRefused):
-        MIRROR_UPSTREAM_FETCHES.labels(channel=channel_name, kind=kind, result="failure").inc()
+        MIRROR_UPSTREAM_FETCHES.labels(channel=channel.name, kind=kind, result="failure").inc()
         raise
     if written is None:
-        MIRROR_UPSTREAM_FETCHES.labels(channel=channel_name, kind=kind, result="failure").inc()
+        MIRROR_UPSTREAM_FETCHES.labels(channel=channel.name, kind=kind, result="failure").inc()
         return False
-    MIRROR_UPSTREAM_FETCHES.labels(channel=channel_name, kind=kind, result="success").inc()
-    MIRROR_UPSTREAM_BYTES.labels(channel=channel_name, kind=kind).inc(written)
-    log.info("mirror.package_cached", channel=channel_name, key=key, size=written)
+    MIRROR_UPSTREAM_FETCHES.labels(channel=channel.name, kind=kind, result="success").inc()
+    MIRROR_UPSTREAM_BYTES.labels(channel=channel.name, kind=kind).inc(written)
+    log.info("mirror.package_cached", channel=channel.name, key=key, size=written)
     return True
 
 
@@ -432,9 +543,9 @@ async def fetch_repodata(storage: Storage, channel: Channel, subdir: str, filena
     Returns True when a usable cached object is available after the call
     (either already within TTL, just refreshed, or a stale fallback worth
     serving). Without a cached copy: False when the upstream doesn't have the
-    file, ``UpstreamUnavailable`` when it couldn't be fetched and
-    ``UpstreamAnswerRefused`` when it is over the limit. Concurrent calls for the
-    same file share one fetch and its outcome.
+    file or the channel was deleted, ``UpstreamUnavailable`` when it couldn't
+    be fetched and ``UpstreamAnswerRefused`` when it is over the limit.
+    Concurrent calls for the same file share one fetch and its outcome.
 
     Cache freshness is keyed on the object's ``last_modified`` timestamp.
     When the cached file is older than ``channel.mirror_cache_seconds``, we
@@ -452,32 +563,33 @@ async def fetch_repodata(storage: Storage, channel: Channel, subdir: str, filena
     if url is None:
         return False
     key = _mirror_key(channel, subdir, filename)
-    channel_name, cache_seconds = channel.name, channel.mirror_cache_seconds
+    ref = _channel_ref(channel)
+    cache_seconds = channel.mirror_cache_seconds
 
     meta = await storage.head(key)
     if _is_fresh(meta, cache_seconds):
-        MIRROR_CACHE_HITS.labels(channel=channel_name, kind="repodata").inc()
+        MIRROR_CACHE_HITS.labels(channel=ref.name, kind="repodata").inc()
         return True
 
-    fetch_id = (channel.id, key, url)
+    fetch_id = (ref.id, key, url)
 
     def refresh() -> Coroutine[None, None, bool]:
-        return _refresh_repodata(storage, channel_name, fetch_id, filename, cache_seconds)
+        return _refresh_repodata(storage, ref, fetch_id, filename, cache_seconds)
 
     failed = _failed_refreshes.get(fetch_id)
     if failed is None or meta is None or meta.last_modified != failed.last_modified:
-        return await _share_fetch(fetch_id, refresh)
+        return await _share_fetch(fetch_id, ref.storage_prefix, refresh)
     age = time.monotonic() - failed.at
     if age >= _FAILED_REFRESH_AGE:
-        return await _share_fetch(fetch_id, refresh)
+        return await _share_fetch(fetch_id, ref.storage_prefix, refresh)
     if age >= _REFRESH_PAUSE:
-        _fetch_unwatched(fetch_id, refresh)
-    MIRROR_CACHE_HITS.labels(channel=channel_name, kind="repodata").inc()
+        _fetch_unwatched(fetch_id, ref.storage_prefix, refresh)
+    MIRROR_CACHE_HITS.labels(channel=ref.name, kind="repodata").inc()
     return True
 
 
 async def _refresh_repodata(
-    storage: Storage, channel_name: str, fetch_id: _FetchId, filename: str, cache_seconds: int
+    storage: Storage, channel: _ChannelRef, fetch_id: _FetchId, filename: str, cache_seconds: int
 ) -> bool:
     _, key, url = fetch_id
     # A fetch may have ended between the caller's look at the cache and now.
@@ -486,20 +598,24 @@ async def _refresh_repodata(
         return True
 
     def count(result: str) -> None:
-        MIRROR_UPSTREAM_FETCHES.labels(channel=channel_name, kind="repodata", result=result).inc()
+        MIRROR_UPSTREAM_FETCHES.labels(channel=channel.name, kind="repodata", result=result).inc()
 
     async def fell_back() -> bool:
         if meta is None:
             return False
-        _remember_failed_refresh(fetch_id, meta)
+        _remember_failed_refresh(fetch_id, meta, channel.storage_prefix)
         if await storage.head(key) is None:  # removed while the upstream was asked
             return False
         count("stale_fallback")
-        log.info("mirror.repodata_stale_fallback", channel=channel_name, key=key)
+        log.info("mirror.repodata_stale_fallback", channel=channel.name, key=key)
         return True
 
     try:
-        written = await _stream_upstream_to_storage(url, storage, key, filename)
+        written = await _stream_upstream_to_storage(url, storage, channel, key, filename)
+    except ChannelGone:
+        _failed_refreshes.pop(fetch_id, None)
+        log.info("mirror.fetch_channel_deleted", channel=channel.name, key=key)
+        return False
     except Exception as exc:
         from_upstream = isinstance(exc, (UpstreamUnavailable, UpstreamAnswerRefused))
         if await fell_back():
@@ -517,13 +633,15 @@ async def _refresh_repodata(
 
     _failed_refreshes.pop(fetch_id, None)
     count("success")
-    MIRROR_UPSTREAM_BYTES.labels(channel=channel_name, kind="repodata").inc(written)
-    log.info("mirror.repodata_refreshed", channel=channel_name, key=key, size=written)
+    MIRROR_UPSTREAM_BYTES.labels(channel=channel.name, kind="repodata").inc(written)
+    log.info("mirror.repodata_refreshed", channel=channel.name, key=key, size=written)
     return True
 
 
-def _remember_failed_refresh(fetch_id: _FetchId, copy: ObjectMeta) -> None:
+def _remember_failed_refresh(fetch_id: _FetchId, copy: ObjectMeta, storage_prefix: str) -> None:
     _failed_refreshes.pop(fetch_id, None)  # to the end of the order
-    _failed_refreshes[fetch_id] = _FailedRefresh(time.monotonic(), copy.last_modified)
+    _failed_refreshes[fetch_id] = _FailedRefresh(
+        time.monotonic(), copy.last_modified, storage_prefix
+    )
     while len(_failed_refreshes) > _MAX_FAILED_REFRESHES:
         del _failed_refreshes[next(iter(_failed_refreshes))]
